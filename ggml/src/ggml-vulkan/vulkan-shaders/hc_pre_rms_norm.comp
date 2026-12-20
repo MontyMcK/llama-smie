@@ -1,0 +1,91 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// hc_pre -> rms_norm -> mul, fused (the read of a hyper-connection stream set, as NemoChonk builds it):
+//
+//   s[i0, it]   = scale * sum_ih x[i0, ih, it] * weights[ih, it]
+//   dst[i0, it] = s[i0, it] / sqrt(mean_i0(s[i0, it]^2) + eps) * m[i0]
+//
+// One workgroup per token. The row is kept in registers (n_embd <= BLOCK_SIZE*MAX_PER).
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
+// the number of streams, at most 4
+layout(constant_id = 1) const uint hc = 3;
+
+#define MAX_PER 16
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+
+    uint nbx0; uint nbx1; uint nbx2;   // x
+    uint nbw0; uint nbw1;              // weights (nbw1 = 0: the same for all tokens)
+    uint nbm0; uint nbm1;              // norm weight (nbm1 = 0: the same for all tokens)
+    uint nbd0; uint nbd1;              // dst
+
+    uint x_offset;
+    uint w_offset;
+    uint m_offset;
+    uint d_offset;
+
+    float scale;
+    float eps;
+};
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer W { float data_w[]; };
+layout(binding = 2, std430) readonly buffer M { float data_m[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+shared float w_s[4];
+shared float red[BLOCK_SIZE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.x;
+
+    if (tid < hc) {
+        w_s[tid] = data_w[w_offset + tid * nbw0 + it * nbw1];
+    }
+    barrier();
+
+    float v[MAX_PER];
+    float sumsq = 0.0f;
+    [[unroll]] for (uint j = 0; j < MAX_PER; ++j) {
+        const uint i0 = tid + j * BLOCK_SIZE;
+        v[j] = 0.0f;
+        if (i0 < n_embd) {
+            const uint xb = x_offset + i0 * nbx0 + it * nbx2;
+            float r = 0.0f;
+            [[unroll]] for (uint ih = 0; ih < hc; ++ih) {
+                r = fma(data_x[xb + ih * nbx1], w_s[ih], r);
+            }
+            r *= scale;
+            v[j] = r;
+            sumsq += r * r;
+        }
+    }
+
+    red[tid] = sumsq;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+
+    const float mean = red[0] / float(n_embd);
+    const float rscale = inversesqrt(mean + eps);
+
+    [[unroll]] for (uint j = 0; j < MAX_PER; ++j) {
+        const uint i0 = tid + j * BLOCK_SIZE;
+        if (i0 < n_embd) {
+            data_d[d_offset + i0 * nbd0 + it * nbd1] = (v[j] * rscale) * data_m[m_offset + i0 * nbm0 + it * nbm1];
+        }
+    }
+}

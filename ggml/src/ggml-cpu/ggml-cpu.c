@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "mxfp4-mmid.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1667,6 +1668,17 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+// MXFP4 experts with few src1 rows (decode, short ubatches): the AVX-512 rows kernel of mxfp4-mmid.cpp, bit-exact with vec_dot
+#define GGML_MXFP4_MMID_MAX_ROWS 128
+static bool ggml_mxfp4_mmid_use(const struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    return src0->type == GGML_TYPE_MXFP4 && type_traits_cpu[GGML_TYPE_MXFP4].vec_dot_type == GGML_TYPE_Q8_0 &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && dst->src[3] == NULL &&
+        src0->ne[0] % 64 == 0 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) &&
+        src1->ne[1]*src1->ne[2] <= GGML_MXFP4_MMID_MAX_ROWS && ggml_mxfp4_mmid_available();
+}
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -1787,9 +1799,20 @@ static void ggml_compute_forward_mul_mat_id(
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
 
+    const bool use_mx = ggml_mxfp4_mmid_use(dst);
+    char * mx_act = use_mx ? incr_ptr_aligned(&wdata_cur, ggml_mxfp4_mmid_act_size(ne10, ne11*ne12), 64) : NULL;
+
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
-    if (src1->type != vec_dot_type) {
+    if (use_mx) {
+        // whole rows per thread: quantize, then convert for the rows kernel
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        for (int64_t j = ith; j < ne11*ne12; j += nth) {
+            const int64_t i11 = j % ne11, i12 = j / ne11;
+            from_float((const float *) ((const char *) src1->data + i11*nb11 + i12*nb12), (char *) params->wdata + j*row_size, ne10);
+            ggml_mxfp4_mmid_prep((char *) params->wdata + j*row_size, row_size, ne10, 1, mx_act + j*ggml_mxfp4_mmid_act_size(ne10, 1), 0, 1);
+        }
+    } else if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -1873,6 +1896,25 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+
+        if (use_mx) {
+            // rows in chunks taken in order by all threads, so that together they stream the expert
+            const void * act[GGML_MXFP4_MMID_MAX_ROWS];
+            float      * out[GGML_MXFP4_MMID_MAX_ROWS];
+            for (int64_t c = 0; c < cne1; ++c) {
+                const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, c);
+                act[c] = mx_act + ((rm.i1 % ne11) + rm.i2*ne11)*ggml_mxfp4_mmid_act_size(ne10, 1);
+                out[c] = (float *) ((char *) dst->data + rm.i1*nb1 + rm.i2*nb2);
+            }
+            const int64_t chunk  = ne00 <= 1024 ? 64 : 16;
+            const int64_t nchunk = (ne01 + chunk - 1)/chunk;
+            atomic_int * ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+            for (int64_t ic = ith; ic < nchunk; ic = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
+                ggml_mxfp4_mmid_rows(src0_cur, nb01, ne00, ic*chunk, MIN((ic + 1)*chunk, ne01), act, out, (int) cne1);
+            }
+            continue;
+        }
+
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -3112,6 +3154,10 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // converted activations of the MXFP4 rows kernel
+                        if (ggml_mxfp4_mmid_use(node)) {
+                            cur += ggml_mxfp4_mmid_act_size(src1->ne[0], src1->ne[1]*src1->ne[2]) + 64;
+                        }
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

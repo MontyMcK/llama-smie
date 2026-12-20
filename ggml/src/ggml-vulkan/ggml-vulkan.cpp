@@ -1,3 +1,4 @@
+#include <unordered_set>
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -1027,7 +1028,84 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
     return &p.cmd_buffers[p.cmd_buffers.size()-1];
 }
 
+// GGML_VK_MOE_PROF: the context whose MoE graph is being computed on this thread, nullptr if none
+static thread_local ggml_backend_vk_context * vk_moe_prof_ctx = nullptr;
+
+static inline double ggml_vk_moe_now_us() {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void ggml_vk_submit_impl(vk_context& ctx, vk::Fence fence);
+
+// the context whose MoE graph is being captured on this thread (see vk_moe_program), nullptr if none
+static thread_local ggml_backend_vk_context * vk_moe_cap_ctx = nullptr;
+
+// a submission during the capture of a MoE graph: remember it, or mark the capture as not replayable
+static void ggml_vk_moe_capture_submit(ggml_backend_vk_context * bctx, vk_context & c, vk::Fence fence) {
+    vk_moe_program * prog = bctx->moe.capture;
+    vk_cached_graph * cap = bctx->active_capture_graph;
+    if (prog == nullptr) {
+        return;
+    }
+    if (c->seqs.empty() && !fence) {
+        return;
+    }
+    // host copies are not repeated by a replay, other fences are waited on by the host
+    if (cap == nullptr || c->p != &cap->resources.cmd_pool || !c->in_memcpys.empty() || !c->out_memcpys.empty() ||
+            !c->memsets.empty() || (fence && fence != bctx->almost_ready_fence) || c->seqs.empty()) {
+        prog->ok = false;
+        return;
+    }
+    for (const auto & seq : c->seqs) {
+        for (const auto & submission : seq) {
+            vk_moe_step st;
+            st.kind = vk_moe_step::SUBMIT;
+            st.cb   = submission.buffer->buf;
+            for (const auto & sem : submission.wait_semaphores) {
+                if (bctx->device->async_use_transfer_queue && sem.s == bctx->transfer_semaphore.s) {
+                    st.wait_transfer = true;
+                } else {
+                    prog->ok = false;
+                }
+            }
+            for (const auto & sem : submission.signal_semaphores) {
+                if (sem.s == bctx->moe.sem && st.signal == 0) {
+                    st.signal = sem.value;
+                } else {
+                    prog->ok = false;
+                }
+            }
+            prog->steps.push_back(st);
+        }
+    }
+    if (fence) {
+        prog->steps.back().almost_ready = true;
+    }
+}
+
+// the context whose graph with MoE cache ops is being computed on this thread (see ggml_vk_moe_async_join)
+static thread_local ggml_backend_vk_context * vk_moe_cur_ctx = nullptr;
+static void ggml_vk_moe_async_join(ggml_backend_vk_context * ctx);
+
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+    if (vk_moe_cap_ctx != nullptr) {
+        ggml_vk_moe_capture_submit(vk_moe_cap_ctx, ctx, fence);
+    }
+    // a host call that runs on the worker: the nodes after it read its result, and they can be in this submit
+    if (vk_moe_cur_ctx != nullptr && vk_moe_cur_ctx->moe.inflight && ctx->p == &vk_moe_cur_ctx->compute_cmd_pool) {
+        ggml_vk_moe_async_join(vk_moe_cur_ctx);
+    }
+    if (vk_moe_prof_ctx == nullptr) {
+        ggml_vk_submit_impl(ctx, fence);
+        return;
+    }
+    const double t0 = ggml_vk_moe_now_us();
+    ggml_vk_submit_impl(ctx, fence);
+    vk_moe_prof_ctx->moe.prof.t_submit += ggml_vk_moe_now_us() - t0;
+    vk_moe_prof_ctx->moe.prof.n_submit += 1;
+}
+
+static void ggml_vk_submit_impl(vk_context& ctx, vk::Fence fence) {
     if (ctx->seqs.empty()) {
         if (fence) {
             ctx->p->q->handle->submit({}, fence);
@@ -4807,6 +4885,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre3_f32,       "dsv4_hc_pre3_f32",       dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0, 3 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post3_f32,      "dsv4_hc_post3_f32",      dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1, 3 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hc_pre_rms_norm_f32[0], "hc_pre_rms_norm3_f32",   hc_pre_rms_norm_f32_len, hc_pre_rms_norm_f32_data, "main", 4, sizeof(vk_op_hc_pre_rms_norm_push_constants), {1, 1, 1}, { 512, 3 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hc_pre_rms_norm_f32[1], "hc_pre_rms_norm4_f32",   hc_pre_rms_norm_f32_len, hc_pre_rms_norm_f32_data, "main", 4, sizeof(vk_op_hc_pre_rms_norm_push_constants), {1, 1, 1}, { 512, 4 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hc_post_pre_rms_norm_f32[0], "hc_post_pre_rms_norm3_f32", hc_post_pre_rms_norm_f32_len, hc_post_pre_rms_norm_f32_data, "main", 8, sizeof(vk_op_hc_post_pre_rms_norm_push_constants), {1, 1, 1}, { 512, 3 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hc_post_pre_rms_norm_f32[1], "hc_post_pre_rms_norm4_f32", hc_post_pre_rms_norm_f32_len, hc_post_pre_rms_norm_f32_data, "main", 8, sizeof(vk_op_hc_post_pre_rms_norm_push_constants), {1, 1, 1}, { 512, 4 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -4819,6 +4903,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[1], "top_k_rows_f16", top_k_rows_f16_len, top_k_rows_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[2], "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
     }
+
+    // the MoE cache ops within the graph (ggml_vk_moe_*), the state has I64 tensors
+    if (device->shader_int64) {
+        ggml_vk_create_pipeline(device, device->pipeline_moe_cache_assign, "moe_cache_assign", moe_cache_assign_len, moe_cache_assign_data, "main", 9, sizeof(vk_op_moe_cache_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_moe_cache_book, "moe_cache_book", moe_cache_book_len, moe_cache_book_data, "main", 9, sizeof(vk_op_moe_cache_push_constants), {1, 1, 1}, {}, 1);
+    }
+    // ggml_internal_host_add: dst, host, rows, ticket
+    ggml_vk_create_pipeline(device, device->pipeline_moe_host_add, "moe_host_add", moe_host_add_len, moe_host_add_data, "main", 4, sizeof(vk_op_moe_host_add_push_constants), {256, 1, 1}, {}, 1);
 
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
@@ -6480,7 +6572,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
 
         device->add_rms_fusion = device->subgroup_arithmetic &&
-                                 device->vendor_id != VK_VENDOR_ID_INTEL;
+                                 device->vendor_id != VK_VENDOR_ID_INTEL &&
+                                 getenv("GGML_VK_DISABLE_ADD_RMS_FUSION") == nullptr;
         device->partials_binding_alignment =
             std::max(4u, (uint32_t)device->properties.limits.minStorageBufferOffsetAlignment);
 
@@ -7371,6 +7464,13 @@ void ggml_vk_ctx_end(vk_context& ctx) {
         vk_instance.pfn_vkCmdEndDebugUtilsLabelEXT(ctx->s->buffer->buf);
     }
 
+    if (ctx->prof_q >= 0) {
+        if (vk_moe_prof_ctx != nullptr && (ctx->p == &vk_moe_prof_ctx->compute_cmd_pool ||
+                (vk_moe_prof_ctx->active_capture_graph && ctx->p == &vk_moe_prof_ctx->active_capture_graph->resources.cmd_pool))) {
+            ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, vk_moe_prof_ctx->moe.prof.qp, ctx->prof_q + 1);
+        }
+        ctx->prof_q = -1;
+    }
     ctx->s->buffer->buf.end();
     ctx->s = nullptr;
 }
@@ -7383,6 +7483,19 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx, bool one_time) {
 
     subctx->seqs.push_back({ ggml_vk_begin_submission(device, *subctx->p, one_time) });
     subctx->s = subctx->seqs[subctx->seqs.size() - 1].data();
+
+    subctx->prof_q = -1;
+    if (vk_moe_prof_ctx != nullptr && (subctx->p == &vk_moe_prof_ctx->compute_cmd_pool ||
+            (vk_moe_prof_ctx->active_capture_graph && subctx->p == &vk_moe_prof_ctx->active_capture_graph->resources.cmd_pool))) {
+        auto & pr = vk_moe_prof_ctx->moe.prof;
+        if (pr.qp && pr.n_q + 2 <= pr.cap) {
+            subctx->prof_q = (int32_t) pr.n_q;
+            pr.q_after_host[pr.n_q] = pr.after_host;
+            pr.after_host = false;
+            pr.n_q += 2;
+            subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, pr.qp, subctx->prof_q);
+        }
+    }
 
     if (vk_instance.debug_utils_support) {
         // outermost region, one per command buffer, so the gaps between submits stand out
@@ -9357,7 +9470,8 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
-    vk_pipeline pipeline = gated ? ctx->device->pipeline_dsv4_hc_pre_gated_f32 : ctx->device->pipeline_dsv4_hc_pre_f32;
+    vk_pipeline pipeline = gated ? ctx->device->pipeline_dsv4_hc_pre_gated_f32 :
+                           x->ne[1] == 3 ? ctx->device->pipeline_dsv4_hc_pre3_f32 : ctx->device->pipeline_dsv4_hc_pre_f32;
     GGML_ASSERT(pipeline != nullptr);
 
     const uint32_t n_embd   = (uint32_t)x->ne[0];
@@ -9372,7 +9486,8 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     vk_op_dsv4_hc_pre_push_constants pc = {
         n_embd, n_tokens,
         ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
-        ggml_vk_nb_elem(weights, 0), ggml_vk_nb_elem(weights, 1), ggml_vk_nb_elem(weights, 2),
+        // weights shared by all tokens (ne[1] == 1) are read with a zero token stride
+        ggml_vk_nb_elem(weights, 0), !gated && weights->ne[1] == 1 ? 0u : ggml_vk_nb_elem(weights, 1), ggml_vk_nb_elem(weights, 2),
         ggml_vk_nb_elem(dst, 0), ggml_vk_nb_elem(dst, 1),
         0, 0, 0,
         scale,
@@ -9385,7 +9500,8 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
 
-    vk_pipeline pipeline = comb ? ctx->device->pipeline_dsv4_hc_post_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline = comb && residual->ne[1] == 3 ? ctx->device->pipeline_dsv4_hc_post3_f32 :
+                           comb ? ctx->device->pipeline_dsv4_hc_post_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_f32;
     GGML_ASSERT(pipeline != nullptr);
 
     const uint32_t n_embd   = (uint32_t)x->ne[0];
@@ -9406,8 +9522,9 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
         n_embd, n_tokens,
         ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1),
         ggml_vk_nb_elem(residual, 0), ggml_vk_nb_elem(residual, 1), ggml_vk_nb_elem(residual, 2),
-        ggml_vk_nb_elem(p_src, 0), ggml_vk_nb_elem(p_src, 1),
-        comb ? ggml_vk_nb_elem(comb, 0) : 0, comb ? ggml_vk_nb_elem(comb, 1) : 0, comb ? ggml_vk_nb_elem(comb, 2) : 0,
+        // post and comb shared by all tokens (token dim 1) are read with a zero token stride
+        ggml_vk_nb_elem(p_src, 0), p_src->ne[1] == 1 ? 0u : ggml_vk_nb_elem(p_src, 1),
+        comb ? ggml_vk_nb_elem(comb, 0) : 0, comb ? ggml_vk_nb_elem(comb, 1) : 0, comb && comb->ne[2] != 1 ? ggml_vk_nb_elem(comb, 2) : 0,
         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
         0, 0, 0, 0, 0,
         gate_scale_in ? 1u : 0u,
@@ -9417,6 +9534,140 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+// hc_pre -> rms_norm -> mul as one kernel, one workgroup per token
+static constexpr uint32_t hc_pre_rms_norm_max_embd = 512 * 16;
+
+static bool ggml_vk_can_fuse_hc_pre_rms_norm(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool disabled = getenv("GGML_VK_DISABLE_HC_PRE_NORM_FUSION") != nullptr;
+    if (disabled) {
+        return false;
+    }
+    if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, hc_pre_rms_norm_mul_pattern)) {
+        return false;
+    }
+    const ggml_tensor * pre = cgraph->nodes[node_idx];
+    const ggml_tensor * rms = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * x   = pre->src[0];
+    const ggml_tensor * w   = pre->src[1];
+    if (ggml_get_op_params_i32(pre, 1) != 0 || (x->ne[1] != 3 && x->ne[1] != 4) ||
+        x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
+        x->ne[0] > hc_pre_rms_norm_max_embd) {
+        return false;
+    }
+    if (rms->src[0] != pre || rms->type != GGML_TYPE_F32 || !ggml_is_contiguous(pre)) {
+        return false;
+    }
+    const ggml_tensor * m = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] != rms && mul->src[1] != rms) || m->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(mul, pre) || m->ne[0] != pre->ne[0] || (m->ne[1] != 1 && m->ne[1] != pre->ne[1]) ||
+        m->ne[2] != 1 || m->ne[3] != 1) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_vk_hc_pre_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * pre, const ggml_tensor * rms, ggml_tensor * mul) {
+    const ggml_tensor * x = pre->src[0];
+    const ggml_tensor * w = pre->src[1];
+    const ggml_tensor * m = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    vk_pipeline pipeline = ctx->device->pipeline_hc_pre_rms_norm_f32[x->ne[1] == 4 ? 1 : 0];
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t n_embd   = (uint32_t)x->ne[0];
+    const uint32_t n_tokens = (uint32_t)x->ne[2];
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,   true);
+    const vk_subbuffer m_buf = ggml_vk_tensor_subbuffer(ctx, m,   true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, mul, true);
+
+    vk_op_hc_pre_rms_norm_push_constants pc = {
+        n_embd, n_tokens,
+        ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
+        ggml_vk_nb_elem(w, 0), w->ne[1] == 1 ? 0u : ggml_vk_nb_elem(w, 1),
+        ggml_vk_nb_elem(m, 0), m->ne[1] == 1 ? 0u : ggml_vk_nb_elem(m, 1),
+        ggml_vk_nb_elem(mul, 0), ggml_vk_nb_elem(mul, 1),
+        0, 0, 0, 0,
+        ggml_get_op_params_f32(pre, 0),
+        ggml_get_op_params_f32(rms, 0),
+    };
+    init_pushconst_tensor_offsets(ctx, pc, x, w, m, nullptr, mul);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, m_buf, d_buf }, pc, { n_tokens, 1, 1 });
+}
+
+// hc_post -> hc_pre -> rms_norm -> mul: the new streams (hc_post) are written too
+static bool ggml_vk_can_fuse_hc_post_pre_rms_norm(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool disabled = getenv("GGML_VK_DISABLE_HC_POST_PRE_FUSION") != nullptr;
+    if (disabled || node_idx + 4 > cgraph->n_nodes) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_pre_rms_norm_mul_pattern, { node_idx, node_idx + 3 })) {
+        return false;
+    }
+    const ggml_tensor * post = cgraph->nodes[node_idx];
+    const ggml_tensor * pre  = cgraph->nodes[node_idx + 1];
+    if (pre->src[0] != post || post->src[3] == nullptr || post->type != GGML_TYPE_F32 || !ggml_is_contiguous(post)) {
+        return false;
+    }
+    for (int s = 0; s < 4; ++s) {
+        if (post->src[s]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    // the hc_pre -> rms_norm -> mul part, as for its own fusion
+    return ggml_vk_can_fuse_hc_pre_rms_norm(ctx, cgraph, node_idx + 1);
+}
+
+static void ggml_vk_hc_post_pre_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * post, const ggml_tensor * pre, const ggml_tensor * rms, ggml_tensor * mul) {
+    const ggml_tensor * x  = post->src[0];
+    const ggml_tensor * r  = post->src[1];
+    const ggml_tensor * pw = post->src[2];
+    const ggml_tensor * c  = post->src[3];
+    const ggml_tensor * w  = pre->src[1];
+    const ggml_tensor * m  = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    vk_pipeline pipeline = ctx->device->pipeline_hc_post_pre_rms_norm_f32[r->ne[1] == 4 ? 1 : 0];
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t n_embd   = (uint32_t)x->ne[0];
+    const uint32_t n_tokens = (uint32_t)x->ne[1];
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,    true);
+    const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, r,    true);
+    const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, pw,   true);
+    const vk_subbuffer c_buf = ggml_vk_tensor_subbuffer(ctx, c,    true);
+    const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, post, true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,    true);
+    const vk_subbuffer m_buf = ggml_vk_tensor_subbuffer(ctx, m,    true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, mul,  true);
+
+    auto off = [&](const ggml_tensor * t) { return get_misalign_bytes(ctx, t) / (uint32_t)ggml_type_size(t->type); };
+
+    vk_op_hc_post_pre_rms_norm_push_constants pc = {
+        n_embd, n_tokens,
+        ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1),
+        ggml_vk_nb_elem(r, 0), ggml_vk_nb_elem(r, 1), ggml_vk_nb_elem(r, 2),
+        ggml_vk_nb_elem(pw, 0), pw->ne[1] == 1 ? 0u : ggml_vk_nb_elem(pw, 1),
+        ggml_vk_nb_elem(c, 0), ggml_vk_nb_elem(c, 1), c->ne[2] == 1 ? 0u : ggml_vk_nb_elem(c, 2),
+        ggml_vk_nb_elem(post, 0), ggml_vk_nb_elem(post, 1), ggml_vk_nb_elem(post, 2),
+        ggml_vk_nb_elem(w, 0), w->ne[1] == 1 ? 0u : ggml_vk_nb_elem(w, 1),
+        ggml_vk_nb_elem(m, 0), m->ne[1] == 1 ? 0u : ggml_vk_nb_elem(m, 1),
+        ggml_vk_nb_elem(mul, 0), ggml_vk_nb_elem(mul, 1),
+        off(x), off(r), off(pw), off(c), off(post), off(w), off(m), off(mul),
+        ggml_get_op_params_f32(pre, 0),
+        ggml_get_op_params_f32(rms, 0),
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, s_buf, w_buf, m_buf, d_buf }, pc, { n_tokens, 1, 1 });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -9530,6 +9781,1298 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
     if (n_group > 1) {
         ctx->prealloc_x_need_sync = true;
     }
+}
+
+// The internal ops of the MoE cache within the graph (see ggml-cuda/internal-ops.cu and tests/test-moe-cache-ops.cpp):
+// ggml_internal_cache_assign, ggml_internal_cache_book, ggml_internal_cache_fill, ggml_internal_host_call, ggml_internal_host_add
+// assign, book and host_add are shaders. fill and host_call need the host within the graph: they copy what the host
+// needs to pinned memory and the submission that holds the copy signals the timeline semaphore of vk_moe_state.
+// ggml_backend_vk_graph_compute calls the host part (ggml_vk_moe_cache_fill_process, ggml_vk_moe_host_serve) before a
+// node that needs it, after it submitted the nodes before it: the device computes them while the host does its part.
+
+static bool ggml_vk_moe_is(const ggml_tensor * op, const char * id) {
+    const char * op_id = ggml_internal_op_id(op);
+    return op_id != nullptr && strcmp(op_id, id) == 0;
+}
+
+static bool ggml_vk_moe_is_any(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strncmp(id, "ggml_internal_", 14) == 0 &&
+        (strcmp(id, "ggml_internal_cache_assign") == 0 || strcmp(id, "ggml_internal_cache_book") == 0 ||
+         strcmp(id, "ggml_internal_cache_fill") == 0   || strcmp(id, "ggml_internal_host_call") == 0 ||
+         strcmp(id, "ggml_internal_host_add") == 0);
+}
+
+// the ops whose graphs need the host: no capture and replay
+static bool ggml_vk_moe_needs_host(const ggml_tensor * op) {
+    return ggml_vk_moe_is(op, "ggml_internal_cache_fill") || ggml_vk_moe_is(op, "ggml_internal_host_call") ||
+        ggml_vk_moe_is(op, "ggml_internal_host_add");
+}
+
+// the i-th int64 of the params of an internal op (an address)
+static int64_t ggml_vk_moe_addr(const ggml_tensor * op, int i) {
+    int64_t addr;
+    memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2*i], sizeof(addr));
+    return addr;
+}
+
+static vk_buffer ggml_vk_moe_create_host_buffer(vk_device & device, size_t size) {
+    return ggml_vk_create_buffer_check(device, size,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+}
+
+static void ggml_vk_moe_init(ggml_backend_vk_context * ctx) {
+    vk_moe_state & ms = ctx->moe;
+    if (!ms.sem) {
+        vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+        vk::SemaphoreCreateInfo ci{};
+        ci.setPNext(&tci);
+        ms.sem   = ctx->device->device.createSemaphore(ci);
+        ms.value = 0;
+        const char * spin = getenv("GGML_VK_MOE_SPIN_US");
+        if (spin != nullptr) {
+            ms.spin_us = std::max<int64_t>(0, atoll(spin));
+        }
+    }
+    if (ms.readback == nullptr) {
+        ms.readback = ggml_vk_moe_create_host_buffer(ctx->device, 1024*1024);
+    }
+}
+
+static void ggml_vk_moe_cleanup(ggml_backend_vk_context * ctx) {
+    vk_moe_state & ms = ctx->moe;
+    if (ms.async) {
+        {
+            std::lock_guard<std::mutex> lk(ms.async->m);
+            ms.async->stop = true;
+        }
+        ms.async->cv.notify_all();
+        if (ms.async->th.joinable()) {
+            ms.async->th.join();
+        }
+        ms.async.reset();
+    }
+    ggml_vk_destroy_buffer(ms.readback);
+    ggml_vk_destroy_buffer(ms.staging);
+    if (ms.sem) {
+        ctx->device->device.destroySemaphore(ms.sem);
+        ms.sem = vk::Semaphore{};
+    }
+    ms.fills.clear();
+    ms.calls.clear();
+    ms.served.clear();
+    if (ms.prof.qp) {
+        ctx->device->device.destroyQueryPool(ms.prof.qp);
+        ms.prof.qp = vk::QueryPool{};
+    }
+}
+
+// exact buffer and byte offset of a tensor
+static void ggml_vk_moe_tensor_buf(ggml_backend_vk_context * ctx, const ggml_tensor * t, vk_buffer & buf, size_t & off) {
+    buf = nullptr;
+    off = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, t->data, buf, off);
+    }
+    if (!buf) {
+        auto * buf_ctx = (ggml_backend_vk_buffer_context *) t->buffer->context;
+        buf = buf_ctx->dev_buffer;
+        off = vk_tensor_offset(t) + t->view_offs;
+    }
+    GGML_ASSERT(buf != nullptr);
+}
+
+// descriptor of a tensor, elem_off is the offset of the tensor in it in elements
+static vk_subbuffer ggml_vk_moe_sb(ggml_backend_vk_context * ctx, const ggml_tensor * t, uint32_t & elem_off) {
+    const vk_subbuffer sb = ggml_vk_tensor_subbuffer(ctx, t, true);
+    elem_off = get_misalign_bytes(ctx, t) / ggml_type_size(t->type);
+    return sb;
+}
+
+// descriptor of host memory in a pinned host buffer of the device, false if it is not in one
+static bool ggml_vk_moe_host_sb(ggml_backend_vk_context * ctx, const void * ptr, size_t size, size_t elem_size, vk_subbuffer & sb, uint32_t & elem_off) {
+    vk_buffer buf;
+    size_t    off;
+    ggml_vk_host_get(ctx->device, ptr, buf, off);
+    if (buf == nullptr || off + size > buf->size) {
+        return false;
+    }
+    const size_t align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const size_t d_off = ggml_vk_descriptor_offset(off, align, elem_size);
+    elem_off = (uint32_t) ((off - d_off) / elem_size);
+    sb = vk_subbuffer{ buf, d_off, size + (off - d_off) };
+    return true;
+}
+
+// the current submission of subctx signals the semaphore, the value it signals
+static uint64_t ggml_vk_moe_signal(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    vk_moe_state & ms = ctx->moe;
+    GGML_ASSERT(ms.sem && subctx->s != nullptr);
+    for (const vk_semaphore & sem : subctx->s->signal_semaphores) {
+        if (sem.s == ms.sem) {
+            return sem.value;
+        }
+    }
+    ms.value++;
+    subctx->s->signal_semaphores.push_back({ ms.sem, ms.value });
+    return ms.value;
+}
+
+// the host waits until the semaphore has the value, the submission that signals it must have been submitted
+// it spins first: the wait is on the path of every layer, and a blocking wait wakes up late
+static void ggml_vk_moe_wait(ggml_backend_vk_context * ctx, uint64_t value) {
+    vk_moe_state & ms = ctx->moe;
+    if (value == 0 || ctx->device->device_lost) {
+        return;
+    }
+    vk::Device dev = ctx->device->device;
+    struct prof_scope {
+        vk_moe_state & ms;
+        double t0;
+        ~prof_scope() {
+            if (ms.prof.every > 0) {
+                ms.prof.t_wait[ms.prof.phase] += ggml_vk_moe_now_us() - t0;
+                ms.prof.n_wait += 1;
+            }
+        }
+    } prof_scope_{ ms, ms.prof.every > 0 ? ggml_vk_moe_now_us() : 0.0 };
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; ; i++) {
+            if (dev.getSemaphoreCounterValue(ms.sem) >= value) {
+                return;
+            }
+            if ((i & 31) == 31 && std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(ms.spin_us)) {
+                break;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+        vk::SemaphoreWaitInfo wi{ {}, 1, &ms.sem, &value };
+        const vk::Result res = dev.waitSemaphores(wi, UINT64_MAX);
+        if (res != vk::Result::eSuccess) {
+            GGML_LOG_ERROR("ggml_vulkan: waitSemaphores of the MoE cache failed\n");
+        }
+    } catch (vk::DeviceLostError &) {
+        if (ggml_vk_set_device_lost(ctx->device)) {
+            GGML_LOG_ERROR("ggml_vulkan: device lost while the host waited for the MoE cache\n");
+        }
+    }
+}
+
+// shader and transfer writes so far are visible to the host after the semaphore
+static void ggml_vk_moe_host_barrier(vk_context & subctx) {
+    vk::MemoryBarrier mb{ vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead };
+    subctx->s->buffer->buf.pipelineBarrier(subctx->p->q->stage_flags, vk::PipelineStageFlagBits::eHost, {}, { mb }, {}, {});
+}
+
+// a full barrier, after writes that the tracking of the nodes does not know about
+static void ggml_vk_moe_sync_all(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    ggml_vk_sync_buffers(ctx, subctx);
+    ctx->unsynced_nodes_written.clear();
+    ctx->unsynced_nodes_written_expensive.clear();
+    ctx->unsynced_nodes_read.clear();
+}
+
+// true if node takes tensor t, also through views
+static bool ggml_vk_moe_reads(const ggml_tensor * node, const ggml_tensor * t) {
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        for (const ggml_tensor * src = node->src[j]; src != nullptr;
+                src = (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE || src->op == GGML_OP_PERMUTE || src->op == GGML_OP_TRANSPOSE) ? src->src[0] : nullptr) {
+            if (src == t) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// GGML_VK_MOE_PROF=N: where the time of the graphs with the MoE cache ops goes, printed every N graphs
+static void ggml_vk_moe_prof_begin(ggml_backend_vk_context * ctx) {
+    auto & pr = ctx->moe.prof;
+    if (pr.every < 0) {
+        const char * env = getenv("GGML_VK_MOE_PROF");
+        pr.every = env != nullptr ? std::max(0, atoi(env)) : 0;
+    }
+    if (pr.every == 0) {
+        return;
+    }
+    vk::Device dev = ctx->device->device;
+    if (!pr.qp) {
+        vk::QueryPoolCreateInfo qci;
+        qci.queryType  = vk::QueryType::eTimestamp;
+        qci.queryCount = pr.cap;
+        pr.qp = dev.createQueryPool(qci);
+        dev.resetQueryPool(pr.qp, 0, pr.cap);
+        pr.q_after_host.assign(pr.cap, 0);
+        pr.q_reason.assign(pr.cap, 'N');
+    }
+    if (pr.pending && pr.n_q > 0) {
+        std::vector<uint64_t> res(2*pr.n_q, 0);
+        (void) dev.getQueryPoolResults(pr.qp, 0, pr.n_q, res.size()*sizeof(uint64_t), res.data(), 2*sizeof(uint64_t),
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+        const double period_us = ctx->device->properties.limits.timestampPeriod/1000.0;
+        double first = -1, prev_end = -1;
+        for (uint32_t q = 0; q + 1 < pr.n_q; q += 2) {
+            if (res[2*q + 1] == 0 || res[2*(q + 1) + 1] == 0) {
+                continue;
+            }
+            const double b = res[2*q]*period_us;
+            const double e = res[2*(q + 1)]*period_us;
+            if (first < 0) {
+                first = b;
+            }
+            static const char reasons[] = "NEFSX";
+            const char * rp = strchr(reasons, pr.q_reason[q]);
+            const int r = rp ? (int) (rp - reasons) : 0;
+            pr.gpu_busy += std::max(0.0, e - b);
+            pr.busy_by[r] += std::max(0.0, e - b);
+            pr.cnt_by[r] += 1;
+            if (prev_end >= 0 && b > prev_end) {
+                pr.gpu_idle += b - prev_end;
+                pr.idle_by[r] += b - prev_end;
+                if (pr.q_after_host[q]) {
+                    pr.gpu_idle_host += b - prev_end;
+                }
+            }
+            prev_end = std::max(prev_end, e);
+            pr.n_batch += 1;
+        }
+        if (first >= 0) {
+            pr.gpu_span += prev_end - first;
+        }
+    }
+    dev.resetQueryPool(pr.qp, 0, pr.cap);
+    std::fill(pr.q_reason.begin(), pr.q_reason.end(), 'N');
+    pr.n_q = 0;
+    pr.pending = false;
+    pr.after_host = false;
+    vk_moe_prof_ctx = ctx;
+}
+
+static void ggml_vk_moe_prof_end(ggml_backend_vk_context * ctx, double t_start) {
+    auto & pr = ctx->moe.prof;
+    if (pr.every <= 0) {
+        return;
+    }
+    vk_moe_prof_ctx = nullptr;
+    pr.pending = true;
+    pr.t_wall += ggml_vk_moe_now_us() - t_start;
+    if (pr.t_last_start > 0) {
+        pr.t_period += t_start - pr.t_last_start;
+    }
+    pr.t_last_start = t_start;
+    pr.n++;
+    if (pr.n % pr.every == 0) {
+        const double k = 1.0/pr.every/1000.0; // ms per graph
+        const double waits = pr.t_wait[0] + pr.t_wait[1] + pr.t_wait[2];
+        const double record = pr.t_wall - waits - pr.t_fn - pr.t_fill - pr.t_submit;
+        GGML_LOG_INFO("vk_moe_prof: %d graphs, ms/graph: period %.2f | wall %.2f = record %.2f + submit %.2f (%.0f) + wait %.2f (fill %.2f, serve %.2f, other %.2f; %.0f waits) "
+                      "+ serve fn %.2f (%.0f) + fill memcpy %.3f (%.1f KiB) | sync after %.2f | GPU busy %.2f, idle %.2f (after host %.2f), span %.2f, %.0f batches\n",
+            pr.every, pr.t_period*k, pr.t_wall*k, record*k, pr.t_submit*k, pr.n_submit/pr.every, waits*k, pr.t_wait[1]*k, pr.t_wait[2]*k, pr.t_wait[0]*k,
+            pr.n_wait/pr.every, pr.t_fn*k, pr.n_fn/pr.every, pr.t_fill*k, pr.fill_bytes/pr.every/1024.0, pr.t_sync*k,
+            pr.gpu_busy*k, pr.gpu_idle*k, pr.gpu_idle_host*k, pr.gpu_span*k, pr.n_batch/pr.every);
+        GGML_LOG_INFO("vk_moe_prof: batches by why they were submitted (count, GPU busy ms, GPU idle before ms per graph): "
+                      "normal %.1f %.2f %.2f | eager %.1f %.2f %.2f | before fill %.1f %.2f %.2f | before serve %.1f %.2f %.2f | end %.1f %.2f %.2f\n",
+            pr.cnt_by[0]/pr.every, pr.busy_by[0]*k, pr.idle_by[0]*k, pr.cnt_by[1]/pr.every, pr.busy_by[1]*k, pr.idle_by[1]*k,
+            pr.cnt_by[2]/pr.every, pr.busy_by[2]*k, pr.idle_by[2]*k, pr.cnt_by[3]/pr.every, pr.busy_by[3]*k, pr.idle_by[3]*k,
+            pr.cnt_by[4]/pr.every, pr.busy_by[4]*k, pr.idle_by[4]*k);
+        if (pr.t_async_fn > 0) {
+            GGML_LOG_INFO("vk_moe_prof: async worker per graph: calls %.2f ms, waits for their arguments %.2f ms (the graph thread waited %.2f ms for them)\n",
+                pr.t_async_fn*k, pr.t_async_wait*k, pr.t_wait[2]*k);
+        }
+        const double last = pr.t_last_start;
+        const int every = pr.every;
+        const vk::QueryPool qp = pr.qp;
+        const uint32_t n_q = pr.n_q;
+        std::vector<uint8_t> qah = std::move(pr.q_after_host);
+        std::vector<char>    qr  = std::move(pr.q_reason);
+        pr = {};
+        pr.every = every; pr.t_last_start = last; pr.qp = qp; pr.n_q = n_q; pr.pending = true; pr.q_after_host = std::move(qah);
+        pr.q_reason = std::move(qr);
+        pr.n = 0;
+    }
+}
+
+// ggml_internal_cache_assign (port of ggml_cuda_internal_cache_assign, shader moe_cache_assign.comp)
+// args: ids I32 [n_used, n_tokens], map, lru, crf, last_use, clock, decay, and carry for a share
+// params: layer, n_slots, n_class, and for a share: the share of the misses in 1/65536, n_zero
+// dst: I32 [n_ids, 4], or [n_ids, 5] with a share (see the shader and internal-ops.cu)
+// the shared memory pool of the shader, in ints: 2*n_expert + 5*n_ids must fit
+static constexpr int64_t vk_moe_cache_assign_smem_ints = 6144;
+static constexpr int64_t vk_moe_cache_assign_wg        = 64;
+static constexpr int64_t vk_moe_cache_share_max_tokens = 8;
+
+static bool ggml_vk_moe_cache_assign_supported(const vk_device & device, const ggml_tensor * op) {
+    if (!device->shader_int64 || device->pipeline_moe_cache_assign == nullptr) {
+        return false;
+    }
+    const ggml_tensor * ids      = op->src[0];
+    const ggml_tensor * map      = op->src[1];
+    const ggml_tensor * lru      = op->src[2];
+    const ggml_tensor * crf      = op->src[3];
+    const ggml_tensor * last_use = op->src[4];
+    const ggml_tensor * clock    = op->src[5];
+    const ggml_tensor * decay    = op->src[6];
+    const ggml_tensor * carry    = op->src[7];
+    if (ids == nullptr || map == nullptr) {
+        return false;
+    }
+    // cache_state_supported of the CUDA op
+    for (const ggml_tensor * t : { lru, crf, last_use, clock, decay }) {
+        if (t == nullptr || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    const int64_t il      = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int64_t n_slots = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    const int64_t n_class = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    if (!(lru->type == GGML_TYPE_I32 && crf->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 &&
+          last_use->type == GGML_TYPE_I64 && clock->type == GGML_TYPE_I64 &&
+          map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && ggml_are_same_shape(map, crf) &&
+          ggml_are_same_shape(crf, last_use) && clock->ne[0] == crf->ne[1] + 2 && ggml_nelements(crf) <= INT32_MAX &&
+          il >= 0 && il < crf->ne[1] && n_slots > 0 && n_slots <= INT32_MAX/8 && n_class > 0 && n_class <= 32 &&
+          n_class <= vk_moe_cache_assign_wg && decay->ne[0] >= n_class &&
+          ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4 && ggml_nelements(lru) <= INT32_MAX)) {
+        return false;
+    }
+    const int64_t n_expert = crf->ne[0];
+    const int64_t n_log    = (ggml_nelements(lru) - (4*n_slots + 2*n_class + 4))/2;
+    const int64_t n_ids    = ggml_nelements(ids);
+
+    if (carry != nullptr) {
+        const int64_t share_q = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+        const int64_t n_zero  = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+        if (carry->type != GGML_TYPE_I32 || !ggml_is_contiguous(carry) || ggml_nelements(carry) != crf->ne[1] ||
+                share_q < 0 || share_q > 65536 || n_zero < 0 || n_zero > 64 || ggml_nrows(ids) > vk_moe_cache_share_max_tokens) {
+            return false;
+        }
+    }
+
+    return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        op->ne[0] == n_ids && op->ne[1] == (carry != nullptr ? 5 : 4) && n_ids > 0 &&
+        std::min<int64_t>(n_ids, n_expert) <= std::min<int64_t>(n_slots, n_log) &&
+        2*n_expert + 5*n_ids <= vk_moe_cache_assign_smem_ints;
+}
+
+static void ggml_vk_moe_cache_assign(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * ids      = dst->src[0];
+    const ggml_tensor * map      = dst->src[1];
+    const ggml_tensor * lru      = dst->src[2];
+    const ggml_tensor * crf      = dst->src[3];
+    const ggml_tensor * last_use = dst->src[4];
+    const ggml_tensor * clock    = dst->src[5];
+    const ggml_tensor * decay    = dst->src[6];
+    const ggml_tensor * carry    = dst->src[7];
+    VK_LOG_DEBUG("ggml_vk_moe_cache_assign(" << ids << ", " << lru << ", " << carry << ", " << dst << ")");
+
+    vk_pipeline pipeline = ctx->device->pipeline_moe_cache_assign;
+    GGML_ASSERT(pipeline != nullptr);
+
+    vk_op_moe_cache_push_constants pc = {};
+    const vk_subbuffer ids_buf   = ggml_vk_moe_sb(ctx, ids,      pc.off_ids);
+    const vk_subbuffer dst_buf   = ggml_vk_moe_sb(ctx, dst,      pc.off_dst);
+    const vk_subbuffer map_buf   = ggml_vk_moe_sb(ctx, map,      pc.off_map);
+    const vk_subbuffer lru_buf   = ggml_vk_moe_sb(ctx, lru,      pc.off_lru);
+    const vk_subbuffer crf_buf   = ggml_vk_moe_sb(ctx, crf,      pc.off_crf);
+    const vk_subbuffer lu_buf    = ggml_vk_moe_sb(ctx, last_use, pc.off_last_use);
+    const vk_subbuffer clock_buf = ggml_vk_moe_sb(ctx, clock,    pc.off_clock);
+    const vk_subbuffer decay_buf = ggml_vk_moe_sb(ctx, decay,    pc.off_decay);
+    vk_subbuffer carry_buf = lru_buf;
+    pc.off_carry = pc.off_lru;
+    if (carry != nullptr) {
+        carry_buf = ggml_vk_moe_sb(ctx, carry, pc.off_carry);
+    }
+
+    pc.il        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    pc.n_ids     = (int32_t) ggml_nelements(ids);
+    pc.n_tokens  = (int32_t) ggml_nrows(ids);
+    pc.share_q   = carry != nullptr ? (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3) : 0u;
+    pc.n_zero    = carry != nullptr ? ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 4) : 0;
+    pc.n_expert  = (int32_t) crf->ne[0];
+    pc.n_layer   = (int32_t) crf->ne[1];
+    pc.n_slots   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    pc.n_class   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    pc.n_decay   = (int32_t) decay->ne[0] - pc.n_class;
+    pc.n_log     = (int32_t) ((ggml_nelements(lru) - (4*(int64_t) pc.n_slots + 2*pc.n_class + 4))/2);
+    pc.has_carry = carry != nullptr ? 1 : 0;
+
+    // the op also writes map, lru, crf, last_use and carry in place, which the node tracker only knows as sources:
+    // a barrier before it if another unsynced node touched them, and they count as written after it.
+    // the tracker has already listed the sources of this node as read, at the end of unsynced_nodes_read: skip those
+    const ggml_tensor * written[] = { map, lru, crf, last_use, carry };
+    size_t n_own = 0;
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        n_own += dst->src[j] != nullptr;
+    }
+    const size_t n_read = ctx->unsynced_nodes_read.size();
+    const std::vector<const ggml_tensor *> others_read(ctx->unsynced_nodes_read.begin(),
+        ctx->unsynced_nodes_read.begin() + (n_read > n_own ? n_read - n_own : 0));
+    bool need_sync = false;
+    for (const ggml_tensor * t : written) {
+        if (t != nullptr && (ggml_vk_overlaps_unsynced(t, others_read) || ggml_vk_overlaps_unsynced(t, ctx->unsynced_nodes_written))) {
+            need_sync = true;
+        }
+    }
+    if (need_sync) {
+        ggml_vk_moe_sync_all(ctx, subctx);
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ids_buf, dst_buf, carry_buf, map_buf, lru_buf, crf_buf, lu_buf, clock_buf, decay_buf }, pc, { 1, 1, 1 });
+
+    for (const ggml_tensor * t : written) {
+        if (t != nullptr) {
+            ctx->unsynced_nodes_written.push_back(t);
+        }
+    }
+}
+
+
+// ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
+// the CRF and the promotion of the hits, then the misses again so that the lists end as if the hits were promoted
+// first, the clock, the counters (see cache_book in ggml-cuda/internal-ops.cu, moe_cache_book.comp)
+// args: src[0] lru (dst is it, in place), src[1] the result of the assign (not read, it only orders the op after the
+//       assign), src[2] crf, src[3] last_use, src[4] clock, src[5] decay
+// params: layer, n_slots, n_class
+// The op also writes crf, last_use and clock, which the node tracker sees only as sources. Every node that reads them
+// (the next assign on the same state) also reads lru, which is dst here, so the tracker puts a barrier in between.
+static bool ggml_vk_moe_cache_book_supported(const vk_device & device, const ggml_tensor * op) {
+    if (!device->shader_int64 || device->pipeline_moe_cache_book == nullptr) {
+        return false;
+    }
+    const ggml_tensor * lru      = op->src[0];
+    const ggml_tensor * crf      = op->src[2];
+    const ggml_tensor * last_use = op->src[3];
+    const ggml_tensor * clock    = op->src[4];
+    const ggml_tensor * decay    = op->src[5];
+
+    // cache_state_supported(op, nullptr, lru, crf, last_use, clock, decay) of the CUDA backend
+    for (const ggml_tensor * t : { lru, crf, last_use, clock, decay }) {
+        if (t == nullptr || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    const int64_t il      = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_slots = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_class = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2);
+
+    return lru->type == GGML_TYPE_I32 && crf->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 &&
+        last_use->type == GGML_TYPE_I64 && clock->type == GGML_TYPE_I64 &&
+        ggml_are_same_shape(crf, last_use) && clock->ne[0] == crf->ne[1] + 2 && ggml_nelements(crf) <= INT32_MAX &&
+        il >= 0 && il < crf->ne[1] && n_slots > 0 && n_slots <= INT32_MAX/8 && n_class > 0 && n_class <= 32 && decay->ne[0] >= n_class &&
+        ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4 &&
+        // the shader indexes in 32 bits
+        ggml_nelements(lru) <= INT32_MAX && decay->ne[0] <= INT32_MAX &&
+        op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) && ggml_nelements(op) == ggml_nelements(lru);
+}
+
+static void ggml_vk_moe_cache_book(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * crf      = dst->src[2];
+    const ggml_tensor * last_use = dst->src[3];
+    const ggml_tensor * clock    = dst->src[4];
+    const ggml_tensor * decay    = dst->src[5];
+    VK_LOG_DEBUG("ggml_vk_moe_cache_book(" << dst << ", " << crf << ", " << last_use << ", " << clock << ", " << decay << ")");
+
+    vk_pipeline pipeline = ctx->device->pipeline_moe_cache_book;
+    GGML_ASSERT(pipeline != nullptr);
+
+    const int32_t n_slots = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int32_t n_class = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+
+    vk_op_moe_cache_push_constants pc = {};
+    // as in CUDA, the lru is dst (a view of src[0], in place)
+    const vk_subbuffer lru_buf      = ggml_vk_moe_sb(ctx, dst,      pc.off_lru);
+    const vk_subbuffer crf_buf      = ggml_vk_moe_sb(ctx, crf,      pc.off_crf);
+    const vk_subbuffer last_use_buf = ggml_vk_moe_sb(ctx, last_use, pc.off_last_use);
+    const vk_subbuffer clock_buf    = ggml_vk_moe_sb(ctx, clock,    pc.off_clock);
+    const vk_subbuffer decay_buf    = ggml_vk_moe_sb(ctx, decay,    pc.off_decay);
+    // ids, dst, carry and map are not used by book, they are bound to the lru
+    pc.off_ids   = pc.off_lru;
+    pc.off_dst   = pc.off_lru;
+    pc.off_carry = pc.off_lru;
+    pc.off_map   = pc.off_lru;
+
+    pc.il        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    pc.n_ids     = 0;
+    pc.n_tokens  = 0;
+    pc.share_q   = 0;
+    pc.n_zero    = 0;
+    pc.n_expert  = (int32_t) crf->ne[0];
+    pc.n_layer   = (int32_t) crf->ne[1];
+    pc.n_slots   = n_slots;
+    pc.n_class   = n_class;
+    pc.n_decay   = (int32_t) (decay->ne[0] - n_class);
+    pc.n_log     = (int32_t) ((ggml_nelements(dst) - (4*(int64_t) n_slots + 2*n_class + 4))/2);
+    pc.has_carry = 0;
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { lru_buf, lru_buf, lru_buf, lru_buf, lru_buf, crf_buf, last_use_buf, clock_buf, decay_buf }, pc, { 1, 1, 1 });
+
+    // crf, last_use and clock are written in place too: a node that reads them without the lru must follow it
+    for (const ggml_tensor * t : { crf, last_use, clock }) {
+        ctx->unsynced_nodes_written.push_back(t);
+    }
+}
+
+
+// ggml_internal_cache_fill (helper 3): copy rows from host memory to rows of a tensor, see ggml-cuda/internal-ops.cu
+// args:   fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
+//         rows  any type, the rows are the slices of dimension dim
+// params: address of the host memory (int64), dim
+// result: fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
+//
+// The device never reads the host memory, so it can be any memory that the CPU reads (the mmap'd model with -lm auto,
+// a pinned host buffer with -lm none): nothing big is pinned or imported (GTT is 31 GiB on a 64 GiB box, the experts
+// of Mistral 5 Nano are 46 GiB, and amdgpu re-faults every imported host page on each submission).
+// - record:  copy the list to moe.readback, the submission signals the timeline semaphore
+// - process: before the first node that takes the result. Wait for the list, then for each entry with a host row:
+//            if the rows tensor is in host-visible device memory (ReBAR, UMA), memcpy the host row straight into it;
+//            otherwise memcpy it to moe.staging and record a copy from there to the tensor.
+// The last copy to a row wins, as in CUDA, where the copies to one tensor run one after the other.
+// GGML_VK_MOE_STAGING_MIB (default 64) sizes moe.staging, GGML_VK_MOE_FILL_STAGING=1 also uses it with ReBAR (A/B).
+
+static constexpr size_t vk_moe_fill_readback_size = 1024*1024; // ggml_vk_moe_init allocates moe.readback with this size
+static constexpr size_t vk_moe_fill_list_align    = 64;
+
+static bool ggml_vk_moe_cache_fill_supported(const vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * fills = op->src[0];
+    const ggml_tensor * rows  = op->src[1];
+    const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+
+    if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 ||
+            rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
+        return false;
+    }
+    // the result is fills, in place
+    if (op->type != GGML_TYPE_I32 || op->ne[0] != fills->ne[0] || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    // the list (2*n int32) is read back in one piece
+    if (2*(size_t) op->ne[0]*sizeof(int32_t) > vk_moe_fill_readback_size) {
+        return false;
+    }
+    // any host address: the host reads it, and a graph that is only measured has none
+    GGML_UNUSED(device);
+    return true;
+}
+
+static void ggml_vk_moe_cache_fill_record(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    vk_moe_state & ms = ctx->moe;
+    const ggml_tensor * rows = dst->src[1];
+    const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    const uint8_t     * host = (const uint8_t *) (intptr_t) ggml_vk_moe_addr(dst, 0);
+    GGML_ASSERT(host != nullptr);
+    GGML_ASSERT(ms.readback != nullptr);
+
+    vk_moe_fill_pending f {};
+    f.node     = dst;
+    f.host     = host;
+    f.row_size = rows->nb[dim];
+    ggml_vk_moe_tensor_buf(ctx, rows, f.dst_buf, f.dst_off);
+    f.dst_size = ggml_nbytes(rows);
+    f.n        = (int32_t) dst->ne[0];
+    ggml_vk_moe_tensor_buf(ctx, dst, f.list_buf, f.list_off);
+    if (f.n <= 0 || f.row_size == 0) {
+        return;
+    }
+
+    // the fills of one lookup pass the list on: one copy for all of them
+    for (const vk_moe_fill_pending & p : ms.fills) {
+        if (dst->src[0] == p.node && p.list_buf == f.list_buf && p.list_off == f.list_off && p.n == f.n) {
+            f.rb_off = p.rb_off;
+            f.value  = p.value;
+            ms.fills.push_back(f);
+            return;
+        }
+    }
+
+    const size_t list_size = 2*(size_t) f.n*sizeof(int32_t);
+    f.rb_off = ms.readback_used;
+    GGML_ASSERT(f.rb_off + list_size <= ms.readback->size && "MoE cache fill: too many lists pending");
+    ms.readback_used = GGML_PAD(f.rb_off + list_size, vk_moe_fill_list_align);
+
+    // the list was written by a shader or a copy
+    vk::MemoryBarrier mb{ vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eTransferRead };
+    subctx->s->buffer->buf.pipelineBarrier(subctx->p->q->stage_flags, subctx->p->q->stage_flags, {}, { mb }, {}, {});
+    subctx->s->buffer->buf.copyBuffer(f.list_buf->buffer, ms.readback->buffer, { vk::BufferCopy{ f.list_off, f.rb_off, list_size } });
+    ggml_vk_moe_host_barrier(subctx);
+
+    f.value = ggml_vk_moe_signal(ctx, subctx);
+    ms.fills.push_back(f);
+    ms.eager = true;
+}
+
+static void ggml_vk_moe_cache_fill_process(ggml_backend_vk_context * ctx, const std::function<void()> & flush) {
+    vk_moe_state & ms = ctx->moe;
+    if (ms.fills.empty()) {
+        return;
+    }
+
+    // the device computes what was recorded so far while the host waits for the lists and copies
+    ms.prof.flush_reason = 'F';
+    flush();
+    if (ms.capture != nullptr) {
+        vk_moe_step st;
+        st.kind  = vk_moe_step::FILL;
+        st.fills = ms.fills;
+        ms.capture->steps.push_back(std::move(st));
+    }
+    ms.prof.phase = 1;
+    uint64_t value = 0;
+    for (const vk_moe_fill_pending & f : ms.fills) {
+        value = std::max(value, f.value);
+    }
+    ggml_vk_moe_wait(ctx, value);
+    if (ctx->device->device_lost) {
+        ms.fills.clear();
+        ms.readback_used = 0;
+        return;
+    }
+
+    // the copies, the last one to a row wins: walk the lists backwards and skip the rows that have a copy
+    struct copy {
+        uint32_t        fill;
+        const uint8_t * src;
+        size_t          dst_off; // in the buffer of the fill
+    };
+    std::vector<copy> copies;
+    const uint8_t * rb = (const uint8_t *) ms.readback->ptr;
+    for (size_t i = ms.fills.size(); i-- > 0; ) {
+        const vk_moe_fill_pending & f = ms.fills[i];
+        const int32_t * list   = (const int32_t *) (rb + f.rb_off);
+        const int64_t   n_rows = (int64_t) (f.dst_size/f.row_size);
+        for (int32_t k = f.n; k-- > 0; ) {
+            const int32_t src_row = list[f.n + k];
+            const int32_t dst_row = list[k];
+            if (src_row < 0) {
+                continue;
+            }
+            if (dst_row < 0 || dst_row >= n_rows) {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    GGML_LOG_WARN("ggml_vulkan: MoE cache fill: row %d of a tensor with %lld rows, not copied\n", dst_row, (long long) n_rows);
+                }
+                continue;
+            }
+            const size_t dst_off = f.dst_off + (size_t) dst_row*f.row_size;
+            bool dup = false;
+            for (const copy & c : copies) {
+                if (c.dst_off == dst_off && ms.fills[c.fill].dst_buf.get() == f.dst_buf.get()) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                copies.push_back({ (uint32_t) i, f.host + (size_t) src_row*f.row_size, dst_off });
+            }
+        }
+    }
+    std::reverse(copies.begin(), copies.end());
+
+    static const bool force_staging = [] {
+        const char * env = getenv("GGML_VK_MOE_FILL_STAGING");
+        return env != nullptr && atoi(env) != 0;
+    }();
+
+    // the rows that go through staging, in regions of a copy per tensor buffer
+    std::vector<std::pair<vk_buffer_struct *, std::vector<vk::BufferCopy>>> regions;
+    vk_context c;
+    size_t s_off      = 0;
+    bool   staging_ok = false; // the copies from staging of the last process are done
+    bool   direct     = false;
+
+    // record the copies from staging so far, the next nodes see them
+    auto emit = [&]() {
+        if (regions.empty()) {
+            return;
+        }
+        if (!c) {
+            c = ggml_vk_get_compute_ctx(ctx);
+        }
+        // the nodes before may read or write the rows (tracking does not know about these copies)
+        ggml_vk_moe_sync_all(ctx, c);
+        for (auto & r : regions) {
+            c->s->buffer->buf.copyBuffer(ms.staging->buffer, r.first->buffer, r.second);
+        }
+        regions.clear();
+        ggml_vk_moe_sync_all(ctx, c);
+        ms.staging_value = ggml_vk_moe_signal(ctx, c);
+    };
+
+    const double t_fill0 = ms.prof.every > 0 ? ggml_vk_moe_now_us() : 0.0;
+    for (const copy & cp : copies) {
+        const vk_moe_fill_pending & f = ms.fills[cp.fill];
+        vk_buffer_struct * buf = f.dst_buf.get();
+        ms.prof.fill_bytes += ms.prof.every > 0 ? (double) f.row_size : 0.0;
+        const vk::MemoryPropertyFlags host_flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+
+        // ReBAR/UMA: the rows that the copy writes are not read by the nodes the device may still compute
+        // (the missing rows of this lookup; the nodes before the lookup are done when its semaphore is signaled),
+        // and the nodes after it are submitted after these writes
+        if (!force_staging && buf->ptr != nullptr && (buf->memory_property_flags & host_flags) == host_flags) {
+            memcpy((uint8_t *) buf->ptr + cp.dst_off, cp.src, f.row_size);
+            direct = true;
+            continue;
+        }
+
+        // the copies from staging are recorded, a replay cannot repeat them
+        if (ms.capture != nullptr) {
+            ms.capture->ok = false;
+        }
+        GGML_ASSERT(!ms.replaying && "MoE cache fill: a replay needs the direct copies");
+        if (ms.staging == nullptr) {
+            size_t mib = 64;
+            const char * env = getenv("GGML_VK_MOE_STAGING_MIB");
+            if (env != nullptr && atoll(env) > 0) {
+                mib = (size_t) atoll(env);
+            }
+            const size_t size = std::min<size_t>(mib*1024*1024, ctx->device->max_buffer_size);
+            ms.staging = ggml_vk_moe_create_host_buffer(ctx->device, size);
+            GGML_ASSERT(ms.staging->ptr != nullptr);
+            GGML_LOG_INFO("ggml_vulkan: MoE cache fill: %.0f MiB staging buffer\n", ms.staging->size/1024.0/1024.0);
+        }
+        if (!staging_ok) {
+            ggml_vk_moe_wait(ctx, ms.staging_value);
+            staging_ok = true;
+        }
+
+        // a row larger than the free staging goes in pieces
+        for (size_t done = 0; done < f.row_size; ) {
+            if (s_off == ms.staging->size) {
+                // staging is full: copy it, wait, start again
+                emit();
+                flush();
+                c = nullptr;
+                ggml_vk_moe_wait(ctx, ms.staging_value);
+                if (ctx->device->device_lost) {
+                    ms.fills.clear();
+                    ms.readback_used = 0;
+                    return;
+                }
+                s_off = 0;
+            }
+            const size_t size = std::min(f.row_size - done, ms.staging->size - s_off);
+            memcpy((uint8_t *) ms.staging->ptr + s_off, cp.src + done, size);
+
+            auto it = std::find_if(regions.begin(), regions.end(), [&](const auto & r) { return r.first == buf; });
+            if (it == regions.end()) {
+                regions.emplace_back(buf, std::vector<vk::BufferCopy>{});
+                it = regions.end() - 1;
+            }
+            it->second.push_back(vk::BufferCopy{ s_off, cp.dst_off + done, size });
+
+            s_off += size;
+            done  += size;
+        }
+    }
+    emit();
+
+    if (direct) {
+        // the write-combined stores reach the device before the nodes that read them are submitted
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_sfence();
+#endif
+    }
+
+    if (ms.prof.every > 0) {
+        ms.prof.t_fill += ggml_vk_moe_now_us() - t_fill0;
+    }
+    ms.prof.phase = 0;
+    ms.prof.after_host = true;
+
+    ms.fills.clear();
+    ms.readback_used = 0;
+}
+
+
+//@@MOE_OPS@@ the ops of the helpers go here
+
+//@@MOE_HOST@@ begin: ggml_internal_host_call, ggml_internal_host_add (helper 4)
+//
+// A function of the host called from within the graph, e.g. to compute part of a layer on the CPU while the device
+// computes the rest (see ggml-cuda/internal-ops.cu for the semantics).
+//
+// ggml_internal_host_call: args cond I32, then up to 3 more contiguous tensors of any type
+//   params: address of the host memory, of the function void (*)(void *) and of its argument (int64 each)
+//   the host memory gets the number of elements >= 0 of cond (int32) and the args from byte 64 on, one after the
+//   other, each padded to 64 bytes; then the function is called, in any case. Result: I32 [1], that number (the ticket)
+// ggml_internal_host_add: args x F32, the ticket, optional rows I32 with one element per row of x
+//   params: address of the host memory, which has the layout of x
+//   dst = x + the rows of the host memory, in place, only if the ticket is not 0 and, with rows, for the rows >= 0
+//
+// Vulkan has no host callback within a command buffer, so the call is split in two:
+// - ggml_vk_moe_host_call_record (in the graph, on the device): copies the args to the host memory (from byte 64 on),
+//   makes the copies visible to the host and makes the open submission signal the timeline semaphore. Nothing else.
+// - ggml_vk_moe_host_serve (on the thread that computes the graph, called by ggml_vk_moe_before before the node that
+//   takes the ticket, i.e. the host_add, or before the next host_call): submits what was recorded (the device computes
+//   the nodes between the call and the add meanwhile), waits for the semaphore, counts cond on the host, writes the
+//   count to the host memory, calls the function, and records the write of the ticket into the next batch.
+// - ggml_vk_moe_host_add: a shader, recorded after the serve, so the rows of the host are in memory before the
+//   submission that reads them (the host writes before a vkQueueSubmit are visible to its commands).
+// The calls share their host memory: one at a time (ggml_vk_moe_before serves an open call before the next is recorded).
+// The device writes the args of the next call only after the host returned from the function of this one, and the
+// host writes the rows of the next call only after the semaphore of the next call, whose signal waits for all the
+// commands before it, also the host_add of this call that read the rows.
+
+#define VK_MOE_HOST_CALL_MAX_ARGS 4
+#define VK_MOE_HOST_CALL_ARGS     64
+
+// bytes of the host memory that a call writes: the count, then the args from byte 64 on, each padded to 64 bytes
+static size_t ggml_vk_moe_host_call_size(const ggml_tensor * op) {
+    size_t size = VK_MOE_HOST_CALL_ARGS;
+    for (int a = 0; a < VK_MOE_HOST_CALL_MAX_ARGS && op->src[a] != nullptr; a++) {
+        size += GGML_PAD(ggml_nbytes(op->src[a]), 64);
+    }
+    return size;
+}
+
+// true if [ptr, ptr + size) is in a pinned host buffer of the device, which the device can copy to and read
+static bool ggml_vk_moe_host_pinned(const vk_device & device, const void * ptr, size_t size) {
+    vk_buffer buf;
+    size_t    off;
+    ggml_vk_host_get(device, ptr, buf, off);
+    return buf != nullptr && off + size <= buf->size;
+}
+
+static bool ggml_vk_moe_host_call_supported(const vk_device & device, const ggml_tensor * op) {
+    int n_args = 0;
+    while (n_args < GGML_MAX_SRC && op->src[n_args] != nullptr) {
+        if (!ggml_is_contiguous(op->src[n_args])) {
+            return false;
+        }
+        n_args++;
+    }
+    if (n_args == 0 || n_args > VK_MOE_HOST_CALL_MAX_ARGS || op->src[0]->type != GGML_TYPE_I32 ||
+            op->type != GGML_TYPE_I32 || ggml_nelements(op) != 1 || !ggml_is_contiguous(op) ||
+            ggml_nelements(op->src[0]) > INT32_MAX) {
+        return false;
+    }
+
+    // a graph that is only measured has no host memory
+    const void * host = (const void *) (intptr_t) ggml_vk_moe_addr(op, 0);
+    return host == nullptr ||
+        ((uintptr_t) host % 64 == 0 && ggml_vk_moe_addr(op, 1) != 0 && ggml_vk_moe_host_pinned(device, host, ggml_vk_moe_host_call_size(op)));
+}
+
+static void ggml_vk_moe_host_call_record(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    vk_moe_state & ms = ctx->moe;
+
+    uint8_t * host = (uint8_t *) (intptr_t) ggml_vk_moe_addr(dst, 0);
+    GGML_ASSERT(host != nullptr && "ggml_internal_host_call: the graph was only measured, it has no host memory");
+
+    // the device would overwrite the args of an open call with the same host memory before the host has them
+    const size_t size = ggml_vk_moe_host_call_size(dst);
+    for (const vk_moe_call_pending & c : ms.calls) {
+        GGML_ASSERT((c.host + ggml_vk_moe_host_call_size(c.node) <= host || host + size <= c.host) &&
+            "ggml_internal_host_call: a call was recorded before the open call on the same host memory was served");
+    }
+
+    // the args from byte 64 on; the nodes that wrote them are synchronized by ggml_vk_build_graph (compute and transfer stages)
+    size_t offset = VK_MOE_HOST_CALL_ARGS;
+    for (int a = 0; a < VK_MOE_HOST_CALL_MAX_ARGS && dst->src[a] != nullptr; a++) {
+        const ggml_tensor * src = dst->src[a];
+        const size_t n = ggml_nbytes(src);
+        if (n > 0) {
+            vk_buffer src_buf;
+            size_t    src_off;
+            ggml_vk_moe_tensor_buf(ctx, src, src_buf, src_off);
+
+            vk_buffer host_buf;
+            size_t    host_off;
+            ggml_vk_host_get(ctx->device, host + offset, host_buf, host_off);
+            GGML_ASSERT(host_buf != nullptr && host_off + n <= host_buf->size);
+
+            const vk::BufferCopy bc{ src_off, host_off, n };
+            subctx->s->buffer->buf.copyBuffer(src_buf->buffer, host_buf->buffer, { bc });
+        }
+        offset += GGML_PAD(n, 64);
+    }
+
+    // the host reads the copies after the semaphore
+    ggml_vk_moe_host_barrier(subctx);
+
+    vk_moe_call_pending c;
+    c.node   = dst;
+    c.fn     = (void (*)(void *)) (intptr_t) ggml_vk_moe_addr(dst, 1);
+    c.user   = (void *) (intptr_t) ggml_vk_moe_addr(dst, 2);
+    c.host   = host;
+    c.n_cond = ggml_nelements(dst->src[0]);
+    ggml_vk_moe_tensor_buf(ctx, dst, c.dst_buf, c.dst_off);
+    GGML_ASSERT(c.fn != nullptr);
+    c.value  = ggml_vk_moe_signal(ctx, subctx);
+    ms.calls.push_back(c);
+
+    // the copies start at once, the device computes the next nodes while the host waits for them
+    ms.eager = true;
+}
+
+// the open calls, in order. flush submits what was recorded: the device computes the nodes after the calls meanwhile
+// GGML_VK_MOE_ASYNC=1: the host calls on a worker thread (see vk_moe_state::async_t)
+static void ggml_vk_moe_async_worker(ggml_backend_vk_context * ctx, vk_moe_state::async_t * a) {
+    vk::Device dev = ctx->device->device;
+    for (;;) {
+        // spin a little: the calls come once per layer
+        for (int spins = 0; a->state.load(std::memory_order_acquire) != 1; ) {
+            if (++spins < 200000) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(a->m);
+            a->cv.wait(lk, [&] { return a->stop || a->state.load(std::memory_order_acquire) == 1; });
+            if (a->stop) {
+                return;
+            }
+        }
+        a->counts.clear();
+        for (const vk_moe_call_pending & c : a->job) {
+            const double t0 = ggml_vk_moe_now_us();
+            if (!ctx->device->device_lost) {
+                try {
+                    while (dev.getSemaphoreCounterValue(ctx->moe.sem) < c.value) {
+#if defined(__x86_64__) || defined(_M_X64)
+                        _mm_pause();
+#endif
+                    }
+                } catch (vk::DeviceLostError &) {
+                    ggml_vk_set_device_lost(ctx->device);
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const double t1 = ggml_vk_moe_now_us();
+            int32_t count = 0;
+            if (!ctx->device->device_lost) {
+                const int32_t * cond = (const int32_t *) (c.host + 64);
+                for (int64_t i = 0; i < c.n_cond; i++) {
+                    count += cond[i] >= 0;
+                }
+            }
+            memcpy(c.host, &count, sizeof(count));
+            c.fn(c.user);
+            const double t2 = ggml_vk_moe_now_us();
+            a->t_wait += t1 - t0;
+            a->t_fn   += t2 - t1;
+            a->n_fn   += 1;
+            a->counts.push_back(count);
+        }
+        a->state.store(2, std::memory_order_release);
+    }
+}
+
+// starts the pending calls on the worker, false if they run here
+static bool ggml_vk_moe_async_start(ggml_backend_vk_context * ctx) {
+    vk_moe_state & ms = ctx->moe;
+    if (ms.async_on < 0) {
+        const char * env = getenv("GGML_VK_MOE_ASYNC");
+        ms.async_on = env != nullptr && atoi(env) != 0;
+    }
+    if (!ms.async_on || ms.inflight) {
+        return false;
+    }
+    // the tickets on the device are written by the host after the calls
+    const vk::MemoryPropertyFlags host_flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    for (const vk_moe_call_pending & c : ms.calls) {
+        if (c.dst_buf->ptr == nullptr || (c.dst_buf->memory_property_flags & host_flags) != host_flags) {
+            return false;
+        }
+    }
+    if (!ms.async) {
+        ms.async = std::make_unique<vk_moe_state::async_t>();
+        ms.async->th = std::thread(ggml_vk_moe_async_worker, ctx, ms.async.get());
+    }
+    vk_moe_state::async_t & a = *ms.async;
+    a.job = ms.calls;
+    {
+        std::lock_guard<std::mutex> lk(a.m);
+        a.state.store(1, std::memory_order_release);
+    }
+    a.cv.notify_one();
+    ms.calls.clear();
+    ms.inflight = true;
+    return true;
+}
+
+static void ggml_vk_moe_async_join(ggml_backend_vk_context * ctx) {
+    vk_moe_state & ms = ctx->moe;
+    if (!ms.inflight) {
+        return;
+    }
+    vk_moe_state::async_t & a = *ms.async;
+    const double t0 = ms.prof.every > 0 ? ggml_vk_moe_now_us() : 0.0;
+    while (a.state.load(std::memory_order_acquire) != 2) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
+    for (size_t k = 0; k < a.job.size(); k++) {
+        const vk_moe_call_pending & c = a.job[k];
+        memcpy((uint8_t *) c.dst_buf->ptr + c.dst_off, &a.counts[k], sizeof(int32_t));
+        ms.served.emplace_back(c.node, a.counts[k]);
+    }
+    if (ms.prof.every > 0) {
+        ms.prof.t_wait[2] += ggml_vk_moe_now_us() - t0; // the graph thread waits for the end of the call
+        ms.prof.t_fn      += 0.0;                        // the call ran on the worker: see the async line
+        ms.prof.n_fn      += a.n_fn;
+        ms.prof.t_wait[0] += 0.0;
+        ms.prof.t_async_fn   += a.t_fn;
+        ms.prof.t_async_wait += a.t_wait;
+    }
+    a.t_fn = a.t_wait = a.n_fn = 0;
+    a.job.clear();
+    a.state.store(0, std::memory_order_release);
+    ms.inflight = false;
+    ms.prof.after_host = true;
+}
+
+static void ggml_vk_moe_host_serve(ggml_backend_vk_context * ctx, const std::function<void()> & flush) {
+    vk_moe_state & ms = ctx->moe;
+    if (ms.calls.empty()) {
+        return;
+    }
+    ms.prof.flush_reason = 'S';
+    flush();
+    if (ms.capture != nullptr) {
+        vk_moe_step st;
+        st.kind  = vk_moe_step::SERVE;
+        st.calls = ms.calls;
+        ms.capture->steps.push_back(std::move(st));
+    }
+    // the worker thread would race with the submits of a replay: replay has nothing to record meanwhile anyway
+    if (ms.replay_mode != 1 && ggml_vk_moe_async_start(ctx)) {
+        return;
+    }
+
+    std::vector<int32_t> counts;
+    counts.reserve(ms.calls.size());
+    ms.prof.phase = 2;
+    for (const vk_moe_call_pending & c : ms.calls) {
+        ggml_vk_moe_wait(ctx, c.value);
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        // the number of elements >= 0 of cond, which the device copied to byte 64; none if the device is lost
+        int32_t count = 0;
+        if (!ctx->device->device_lost) {
+            const int32_t * cond = (const int32_t *) (c.host + VK_MOE_HOST_CALL_ARGS);
+            for (int64_t i = 0; i < c.n_cond; i++) {
+                count += cond[i] >= 0;
+            }
+        }
+        memcpy(c.host, &count, sizeof(count));
+
+        // also without elements: the function reads the count and returns
+        const double t_fn0 = ms.prof.every > 0 ? ggml_vk_moe_now_us() : 0.0;
+        c.fn(c.user);
+        if (ms.prof.every > 0) {
+            ms.prof.t_fn += ggml_vk_moe_now_us() - t_fn0;
+            ms.prof.n_fn += 1;
+        }
+
+        counts.push_back(count);
+        ms.served.emplace_back(c.node, count);
+    }
+
+    // the tickets, before the nodes that take them (the host_add reads its ticket on the device): copied from the
+    // count in the host memory, so that the commands do not depend on it and a replay repeats them (the host wrote
+    // the count before the submission that copies it)
+    if (!ms.replaying) {
+        vk_context subctx = ggml_vk_get_compute_ctx(ctx);
+        for (size_t k = 0; k < ms.calls.size(); k++) {
+            const vk_moe_call_pending & c = ms.calls[k];
+            vk_buffer hb;
+            size_t    ho;
+            ggml_vk_host_get(ctx->device, c.host, hb, ho);
+            GGML_ASSERT(hb != nullptr);
+            subctx->s->buffer->buf.copyBuffer(hb->buffer, c.dst_buf->buffer, { vk::BufferCopy{ ho, c.dst_off, sizeof(int32_t) } });
+        }
+        ggml_vk_moe_sync_all(ctx, subctx);
+    }
+    GGML_UNUSED(counts);
+
+    ms.calls.clear();
+    ms.prof.phase = 0;
+    ms.prof.after_host = true;
+}
+
+static bool ggml_vk_moe_host_add_supported(const vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * x      = op->src[0];
+    const ggml_tensor * ticket = op->src[1];
+    const ggml_tensor * rows   = op->src[2];
+
+    if (device->pipeline_moe_host_add == nullptr ||
+            x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+            op->type != GGML_TYPE_F32 || !ggml_are_same_shape(op, x) || !ggml_is_contiguous(op) ||
+            ticket == nullptr || ticket->type != GGML_TYPE_I32 || ggml_nelements(ticket) != 1 ||
+            (rows != nullptr && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || ggml_nelements(rows) != ggml_nrows(x)))) {
+        return false;
+    }
+
+    // one workgroup row per row of x, 32-bit indices with room for the offsets of the descriptors
+    const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+    if (ggml_nrows(x) > (int64_t) max_wg[1] || CEIL_DIV(x->ne[0], (int64_t) 256) > (int64_t) max_wg[0] ||
+            ggml_nelements(x) > (int64_t) (UINT32_MAX/2)) {
+        return false;
+    }
+
+    // a graph that is only measured has no host memory
+    const void * host = (const void *) (intptr_t) ggml_vk_moe_addr(op, 0);
+    return host == nullptr || ((uintptr_t) host % sizeof(float) == 0 && ggml_vk_moe_host_pinned(device, host, ggml_nbytes(x)));
+}
+
+static void ggml_vk_moe_host_add(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * ticket = dst->src[1];
+    const ggml_tensor * rows   = dst->src[2];
+    const float       * host   = (const float *) (intptr_t) ggml_vk_moe_addr(dst, 0);
+    GGML_ASSERT(host != nullptr && "ggml_internal_host_add: the graph was only measured, it has no host memory");
+
+    // the count of the call, if this graph served it: nothing to add without elements
+    // (if not, e.g. the call was served by an earlier graph, the shader reads the ticket that the serve wrote)
+    const ggml_tensor * call = ticket->view_src != nullptr ? ticket->view_src : ticket;
+    for (const auto & s : ctx->moe.served) {
+        if (s.first == call) {
+            // with replay the commands must not depend on the count, the shader skips a 0 ticket
+            if (s.second == 0 && ctx->moe.replay_mode == 0) {
+                return;
+            }
+            break;
+        }
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_moe_host_add;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    uint32_t off_dst    = 0;
+    uint32_t off_host   = 0;
+    uint32_t off_rows   = 0;
+    uint32_t off_ticket = 0;
+    const vk_subbuffer d_buf = ggml_vk_moe_sb(ctx, dst,    off_dst);
+    // the ticket is the count at the start of the host memory of the call, which the host writes before the function:
+    // with GGML_VK_MOE_ASYNC the call can still run while this node is recorded
+    vk_subbuffer t_buf;
+    const void * call_host = call->op == GGML_OP_CUSTOM ? (const void *) (intptr_t) ggml_vk_moe_addr(call, 0) : nullptr;
+    if (call_host == nullptr || !ggml_vk_moe_host_sb(ctx, call_host, sizeof(int32_t), sizeof(int32_t), t_buf, off_ticket)) {
+        GGML_ASSERT(!ctx->moe.inflight);
+        t_buf = ggml_vk_moe_sb(ctx, ticket, off_ticket);
+    }
+    const vk_subbuffer r_buf = rows != nullptr ? ggml_vk_moe_sb(ctx, rows, off_rows) : t_buf;
+    vk_subbuffer h_buf;
+    const bool pinned = ggml_vk_moe_host_sb(ctx, host, ggml_nbytes(dst), sizeof(float), h_buf, off_host);
+    GGML_ASSERT(pinned && "ggml_internal_host_add: the host memory is not in a pinned host buffer of the device");
+
+    const uint32_t ne0   = (uint32_t) dst->ne[0];
+    const uint32_t nrows = (uint32_t) ggml_nrows(dst);
+    const bool     vec4s = ne0 % 4 == 0 && off_dst % 4 == 0 && off_host % 4 == 0;
+
+    const vk_op_moe_host_add_push_constants pc = {
+        off_dst, off_host, off_rows, off_ticket, ne0, nrows, rows != nullptr ? 1u : 0u, vec4s ? 1u : 0u,
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { d_buf, h_buf, r_buf, t_buf }, pc, { vec4s ? ne0/4 : ne0, nrows, 1 });
+}
+
+//@@MOE_HOST@@ end
+
+static bool ggml_vk_moe_supported(const vk_device & device, const ggml_tensor * op) {
+    if (ggml_vk_moe_is(op, "ggml_internal_cache_assign")) {
+        return ggml_vk_moe_cache_assign_supported(device, op);
+    }
+    if (ggml_vk_moe_is(op, "ggml_internal_cache_book")) {
+        return ggml_vk_moe_cache_book_supported(device, op);
+    }
+    if (ggml_vk_moe_is(op, "ggml_internal_cache_fill")) {
+        return ggml_vk_moe_cache_fill_supported(device, op);
+    }
+    if (ggml_vk_moe_is(op, "ggml_internal_host_call")) {
+        return ggml_vk_moe_host_call_supported(device, op);
+    }
+    if (ggml_vk_moe_is(op, "ggml_internal_host_add")) {
+        return ggml_vk_moe_host_add_supported(device, op);
+    }
+    return false;
+}
+
+// records the device part of an op, false if it is not one of them
+static bool ggml_vk_moe_record(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * node) {
+    ggml_vk_moe_init(ctx);
+    if (ggml_vk_moe_is(node, "ggml_internal_cache_assign")) {
+        ggml_vk_moe_cache_assign(ctx, subctx, node);
+    } else if (ggml_vk_moe_is(node, "ggml_internal_cache_book")) {
+        ggml_vk_moe_cache_book(ctx, subctx, node);
+    } else if (ggml_vk_moe_is(node, "ggml_internal_cache_fill")) {
+        ggml_vk_moe_cache_fill_record(ctx, subctx, node);
+    } else if (ggml_vk_moe_is(node, "ggml_internal_host_call")) {
+        ggml_vk_moe_host_call_record(ctx, subctx, node);
+    } else if (ggml_vk_moe_is(node, "ggml_internal_host_add")) {
+        ggml_vk_moe_host_add(ctx, subctx, node);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// before nodes [i0, i1] are recorded: the host part that they need
+static void ggml_vk_moe_before(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int i0, int i1, const std::function<void()> & flush) {
+    vk_moe_state & ms = ctx->moe;
+    if (ms.fills.empty() && ms.calls.empty() && !ms.eager) {
+        return;
+    }
+    bool fill  = false;
+    bool serve = false;
+    bool other = false;
+    for (int i = i0; i <= i1; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        const bool is_fill = ggml_vk_moe_is(node, "ggml_internal_cache_fill");
+        const bool is_call = ggml_vk_moe_is(node, "ggml_internal_host_call");
+        other = other || !ggml_vk_moe_is_any(node);
+        // a fill that takes the list of an open fill only passes it on
+        for (size_t k = 0; k < ms.fills.size() && !fill && !is_fill; k++) {
+            fill = ggml_vk_moe_reads(node, ms.fills[k].node);
+        }
+        // the calls share their host memory: one at a time
+        serve = serve || (is_call && !ms.calls.empty());
+        for (size_t k = 0; k < ms.calls.size() && !serve; k++) {
+            serve = ggml_vk_moe_reads(node, ms.calls[k].node);
+        }
+    }
+    if (fill) {
+        ggml_vk_moe_cache_fill_process(ctx, flush);
+    }
+    if (serve) {
+        ggml_vk_moe_host_serve(ctx, flush);
+        if (ms.ramp0 < 0) {
+            const char * env = getenv("GGML_VK_MOE_RAMP");
+            ms.ramp0 = env != nullptr ? std::max(0, atoi(env)) : 0;
+        }
+        // the device waits for the nodes after the serve: submit them in small batches at first
+        ms.ramp = ms.ramp0;
+    }
+    if (other && ms.eager) {
+        // the lookup and the copies to the host start now, the device computes the next nodes while the host waits
+        ms.prof.flush_reason = 'E';
+        flush();
+        ms.eager = false;
+    }
+}
+
+// at the end of a graph: the host parts that no node took
+static void ggml_vk_moe_finish(ggml_backend_vk_context * ctx, const std::function<void()> & flush) {
+    vk_moe_state & ms = ctx->moe;
+    ggml_vk_moe_async_join(ctx);
+    if (!ms.fills.empty()) {
+        ggml_vk_moe_cache_fill_process(ctx, flush);
+    }
+    if (!ms.calls.empty()) {
+        ggml_vk_moe_host_serve(ctx, flush);
+    }
+    ms.served.clear();
+    ms.eager = false;
 }
 
 static bool ggml_vk_can_use_oversized_fp8_matmul(const vk_device & device, const ggml_tensor * dst) {
@@ -16393,10 +17936,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_DSV4_HC_PRE:
+        if (ctx->fused_hc_pre_rms_norm) {
+            ggml_vk_hc_pre_rms_norm(ctx, compute_ctx, node, cgraph->nodes[node_idx + 1], cgraph->nodes[node_idx + 2]);
+            break;
+        }
         ggml_vk_dsv4_hc_pre(ctx, compute_ctx, src0, src1, node);
 
         break;
     case GGML_OP_DSV4_HC_POST:
+        if (ctx->fused_hc_post_pre_rms_norm) {
+            ggml_vk_hc_post_pre_rms_norm(ctx, compute_ctx, node, cgraph->nodes[node_idx + 1], cgraph->nodes[node_idx + 2], cgraph->nodes[node_idx + 3]);
+            break;
+        }
         ggml_vk_dsv4_hc_post(ctx, compute_ctx, src0, src1, src2, src3, node);
 
         break;
@@ -16521,6 +18072,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
+        if (ggml_vk_moe_record(ctx, compute_ctx, node)) {
+            break;
+        }
         GGML_ASSERT(ggml_vk_is_top_k_rows(node));
         ggml_vk_top_k_rows(ctx, compute_ctx, node);
 
@@ -16608,7 +18162,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 
         // Remember the captured submissions. A replay can't redo host-side copies or semaphore signals.
         // Waiting on the transfer queue is fine, because the replay adds that wait again.
-        if (ctx->active_capture_graph) {
+        if (ctx->active_capture_graph && ctx->moe.capture == nullptr) {
             vk_cached_graph * cap = ctx->active_capture_graph;
             bool replayable = subctx->in_memcpys.empty() && subctx->out_memcpys.empty() && subctx->memsets.empty() &&
                               subctx->p == &cap->resources.cmd_pool;
@@ -16664,6 +18218,7 @@ static void ggml_vk_graph_retire(ggml_backend_vk_context * ctx, vk_cached_graph 
     }
     graph->resources = {};
     graph->warmup_complete = false;
+    graph->moe_prog.reset();
 }
 
 void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
@@ -16743,6 +18298,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
+
+    ggml_vk_moe_cleanup(ctx);
 
     for (auto & [key, graph] : ctx->vk_graphs) {
         ggml_vk_graph_retire(ctx, graph.get());
@@ -17364,7 +18921,11 @@ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    const double t_sync0 = ctx->moe.prof.every > 0 ? ggml_vk_moe_now_us() : 0.0;
     ggml_vk_synchronize(ctx);
+    if (ctx->moe.prof.every > 0) {
+        ctx->moe.prof.t_sync += ggml_vk_moe_now_us() - t_sync0;
+    }
 
     ggml_vk_graph_cleanup(ctx);
 }
@@ -18249,6 +19810,16 @@ static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const 
     return it->second.get();
 }
 
+// the unique id of the Vulkan buffer behind a tensor, 0 if it is not in one
+static uint64_t ggml_vk_buffer_uid(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf == nullptr || !ggml_backend_buffer_is_vk(buf)) {
+        return 0;
+    }
+    const auto * buf_ctx = (const ggml_backend_vk_buffer_context *) buf->context;
+    return buf_ctx->dev_buffer ? buf_ctx->dev_buffer->uid : 0;
+}
+
 static bool ggml_vk_graph_update_required(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, vk_cached_graph * graph) {
     const bool fusion_changed = graph->disable_fusion != ctx->device->disable_fusion;
     graph->disable_fusion = ctx->device->disable_fusion;
@@ -18277,8 +19848,10 @@ static bool ggml_vk_graph_update_required(ggml_backend_vk_context * ctx, ggml_cg
         // ggml_tensor has padding after type, and tensor creation can leave garbage there
         memset((char *) &prop.node + sizeof(prop.node.type), 0, offsetof(ggml_tensor, buffer) - sizeof(prop.node.type));
         prop.use_count = ggml_node_get_use_count(cgraph, i);
+        prop.buffer_uid = ggml_vk_buffer_uid(cgraph->nodes[i]);
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
+                prop.src_buffer_uids[j] = ggml_vk_buffer_uid(cgraph->nodes[i]->src[j]);
                 prop.src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
                 prop.src_buffers[j] = cgraph->nodes[i]->src[j]->buffer;
                 memcpy(prop.src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.src_ne[j]));
@@ -18363,6 +19936,95 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
+static bool ggml_vk_moe_replay_enabled(ggml_backend_vk_context * ctx) {
+    if (ctx->moe.replay_mode < 0) {
+        const char * env = getenv("GGML_VK_MOE_REPLAY");
+        ctx->moe.replay_mode = (env == nullptr || atoi(env) != 0) ? 1 : 0;
+    }
+    return ctx->moe.replay_mode == 1;
+}
+
+// submits the captured command buffers of a MoE graph and runs its host steps in between (see vk_moe_program)
+static bool ggml_vk_moe_replay(ggml_backend_vk_context * ctx, vk_cached_graph * cached, double t_start) {
+    // a buffer destroyed since the capture may be one the descriptors point to, so record normally and capture again
+    if (ctx->device->buffer_destroy_count.load(std::memory_order_acquire) != cached->destroy_count_at_capture) {
+        ggml_vk_graph_retire(ctx, cached);
+        return false;
+    }
+    if (!ggml_vk_graph_flush_pending(ctx)) {
+        return false;
+    }
+    ggml_vk_submit_transfer_ctx(ctx);
+
+    const std::shared_ptr<vk_moe_program> keep = cached->moe_prog;
+    const vk_moe_program & prog = *keep;
+    vk_moe_state & ms = ctx->moe;
+    auto & pr = ms.prof;
+    if (pr.every > 0 && pr.qp && prog.prof_n_q <= pr.cap) {
+        pr.n_q = prog.prof_n_q;
+        std::copy(prog.prof_q_after_host.begin(), prog.prof_q_after_host.end(), pr.q_after_host.begin());
+    }
+
+    const uint64_t base = ms.value;
+    auto map = [&](uint64_t v) { return v == 0 ? uint64_t(0) : v - prog.value_base + base; };
+    const std::function<void()> noop = []() {};
+
+    ms.replaying = true;
+    bool first = true;
+    for (const vk_moe_step & st : prog.steps) {
+        if (st.kind == vk_moe_step::SUBMIT) {
+            vk::Semaphore wait_sem = ctx->transfer_semaphore.s;
+            uint64_t wait_val = ctx->transfer_semaphore.value;
+            vk::PipelineStageFlags wait_stage = ctx->device->compute_queue->stage_flags;
+            // the first submit may need to wait for the transfer queue
+            const bool wait = first && ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < wait_val;
+            if (wait) {
+                ctx->transfer_semaphore_last_submitted = wait_val;
+            }
+            first = false;
+            uint64_t sig = map(st.signal);
+            vk::Fence fence = {};
+            if (st.almost_ready && !ctx->almost_ready_fence_pending) {
+                fence = ctx->almost_ready_fence;
+                ctx->almost_ready_fence_pending = true;
+            }
+            vk::TimelineSemaphoreSubmitInfo tl_info{ wait ? 1u : 0u, &wait_val, sig ? 1u : 0u, &sig };
+            vk::SubmitInfo si{ wait ? 1u : 0u, &wait_sem, &wait_stage, 1, &st.cb, sig ? 1u : 0u, &ms.sem };
+            if (wait || sig) {
+                si.setPNext(&tl_info);
+            }
+            const double t0 = pr.every > 0 ? ggml_vk_moe_now_us() : 0.0;
+            ctx->device->compute_queue->handle->submit({ si }, fence);
+            if (pr.every > 0) {
+                pr.t_submit += ggml_vk_moe_now_us() - t0;
+                pr.n_submit += 1;
+            }
+        } else if (st.kind == vk_moe_step::FILL) {
+            ms.fills = st.fills;
+            for (auto & f : ms.fills) {
+                f.value = map(f.value);
+            }
+            ggml_vk_moe_cache_fill_process(ctx, noop);
+        } else {
+            ms.calls = st.calls;
+            for (auto & c : ms.calls) {
+                c.value = map(c.value);
+            }
+            ggml_vk_moe_host_serve(ctx, noop);
+        }
+    }
+    ms.value = std::max(ms.value, map(prog.value_end));
+    ms.replaying = false;
+    ms.served.clear();
+    ms.eager = false;
+    ctx->submit_pending = true;
+    cached->in_flight = true;
+    ggml_vk_moe_prof_end(ctx, t_start);
+    return true;
+}
+
+// GGML_VK_REPLAY_CHECK=<name>: after a graph with an ARGSORT node of that name, read it back and check that it is a
+// permutation prefix (debugging the graph replay)
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -18387,8 +20049,26 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     vk_cached_graph * cached = nullptr;
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
-    if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
-        cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
+    // the MoE cache ops that need the host within the graph cannot be replayed
+    bool moe_host = false;
+    for (int i = 0; i < cgraph->n_nodes && !moe_host; i++) {
+        moe_host = cgraph->nodes[i]->op == GGML_OP_CUSTOM && ggml_vk_moe_needs_host(cgraph->nodes[i]);
+    }
+
+    const double moe_t_start = moe_host ? ggml_vk_moe_now_us() : 0.0;
+    if (moe_host) {
+        ggml_vk_moe_prof_begin(ctx);
+        ggml_vk_moe_replay_enabled(ctx);
+        vk_moe_cur_ctx = ctx;
+    }
+
+    if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx) && (!moe_host || ggml_vk_moe_replay_enabled(ctx))) {
+        // graphs of different shapes (e.g. the batches of 1-3 tokens of speculative decoding) can start at the same node
+        // address: keep a capture for each, so that alternating shapes still replay (the nodes are compared anyway)
+        const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes - 1];
+        const uintptr_t key = (uintptr_t) cgraph->nodes[0] ^ ((uintptr_t) cgraph->n_nodes * 0x9E3779B97F4A7C15ull) ^
+                              ((uintptr_t) last->ne[1] << 52) ^ ((uintptr_t) cgraph->nodes[0]->ne[1] << 40);
+        cached = ggml_vk_graph_get(ctx, (const void *) key);
         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
             // a different graph: drop the old capture and allow capturing again
             ggml_vk_graph_retire(ctx, cached);
@@ -18396,14 +20076,33 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         } else if (!cached->disabled) {
             if (!cached->warmup_complete) {
                 vk_graph_capture = true;
-            } else if (!cached->resources.cmd_buffers.empty() && !cached->in_flight) {
+            } else if ((moe_host ? (cached->moe_prog && cached->moe_prog->ok) : !cached->resources.cmd_buffers.empty()) &&
+                       !cached->in_flight) {
                 // a capture still in flight can't be submitted again, so record normally
                 vk_graph_replay = true;
             }
         }
     }
 
-    if (vk_graph_replay && ggml_vk_graph_replay(ctx, cached)) {
+    // GGML_VK_MOE_REPLAY_ALT=N: replay only in every other window of N MoE graphs (A/B in one process)
+    if (moe_host) {
+        static const int alt = getenv("GGML_VK_MOE_REPLAY_ALT") ? atoi(getenv("GGML_VK_MOE_REPLAY_ALT")) : 0;
+        ctx->moe.graph_n++;
+        if (alt > 0 && ((ctx->moe.graph_n - 1) / alt) % 2 == 1) {
+            vk_graph_replay  = false;
+            vk_graph_capture = false;
+        }
+    }
+
+    if (vk_graph_replay && moe_host) {
+        if (ggml_vk_moe_replay(ctx, cached, moe_t_start)) {
+            vk_moe_cur_ctx = nullptr;
+            if (!ctx->device->support_async) {
+                ggml_vk_synchronize(ctx);
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+    } else if (vk_graph_replay && ggml_vk_graph_replay(ctx, cached)) {
         if (!ctx->device->support_async) {
             ggml_vk_synchronize(ctx);
         }
@@ -18425,6 +20124,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         saved_descriptor_set_requirements = ctx->pipeline_descriptor_set_requirements;
         ctx->descriptor_set_idx = 0;
         ctx->pipeline_descriptor_set_requirements = 0;
+        if (moe_host) {
+            cached->moe_prog = std::make_shared<vk_moe_program>();
+            cached->moe_prog->value_base = ctx->moe.value;
+            ctx->moe.capture = cached->moe_prog.get();
+            vk_moe_cap_ctx = ctx;
+        }
     }
 
     ctx->prealloc_size_add_rms_partials_offset = 0;
@@ -18550,6 +20255,55 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
+    // submits what was recorded so far, for the host part of the MoE cache ops (see ggml_vk_moe_before)
+    int moe_next_node = 0;
+    const std::function<void()> moe_flush = [&]() {
+        ctx->moe.eager = false;
+        const double t_flush0 = ctx->moe.prof.every > 0 ? ggml_vk_moe_now_us() : 0.0;
+        struct flush_prof {
+            vk_moe_state & ms; double t0;
+            ~flush_prof() { if (ms.prof.every > 0) { ms.prof.t_flush += ggml_vk_moe_now_us() - t0; ms.prof.n_flush += 1; } }
+        } flush_prof_{ ctx->moe, t_flush0 };
+        if (!ctx->compute_ctx.expired()) {
+            vk_context c = ctx->compute_ctx.lock();
+            if (ctx->moe.prof.every > 0 && c->prof_q >= 0) {
+                ctx->moe.prof.q_reason[c->prof_q] = ctx->moe.prof.flush_reason;
+            }
+            ctx->moe.prof.flush_reason = 'N';
+            if (!c->out_memcpys.empty()) {
+                // read-backs queued before the graph are only done by a synchronize
+                ggml_vk_synchronize(ctx);
+            } else {
+                ggml_vk_ctx_end(c);
+                if (ctx->moe.capture != nullptr && (!c->in_memcpys.empty() || !c->memsets.empty())) {
+                    ctx->moe.capture->ok = false;
+                }
+                for (auto & cpy : c->in_memcpys) {
+                    memcpy(cpy.dst, cpy.src, cpy.n);
+                }
+                for (auto & mset : c->memsets) {
+                    memset(mset.dst, mset.val, mset.n);
+                }
+                c->in_memcpys.clear();
+                c->memsets.clear();
+                c->exit_tensor_idx = -1;
+                ctx->compute_ctx.reset();
+                if (ctx->device->serialize_submissions) {
+                    ggml_vk_submit(c, ctx->fence);
+                    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "MoE cache waitForFences", ctx->device);
+                    ctx->device->device.resetFences({ ctx->fence });
+                } else {
+                    ggml_vk_submit(c, {});
+                }
+                ctx->submit_pending = true;
+            }
+        }
+        first_node_in_batch = true;
+        submitted_nodes = 0;
+        batch_flops = 0;
+        submit_node_idx = moe_next_node;
+    };
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -18583,6 +20337,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_hc_pre_rms_norm = false;
+        ctx->fused_hc_post_pre_rms_norm = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
         const char *fusion_string {};
@@ -18663,6 +20419,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (ggml_vk_can_fuse_hc_post_pre_rms_norm(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 3;
+                ctx->fused_hc_post_pre_rms_norm = true;
+                ctx->fused_ops_write_mask |= 1 << 0; // the new streams
+                fusion_string = "HC_POST_PRE_RMS_NORM_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 4, false);
+            } else if (ggml_vk_can_fuse_hc_pre_rms_norm(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_hc_pre_rms_norm = true;
+                fusion_string = "HC_PRE_RMS_NORM_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 3, false);
             } else if (ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
                 ctx->num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
@@ -18855,15 +20622,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_hc_pre_rms_norm = false;
+                ctx->fused_hc_post_pre_rms_norm = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;
             }
         }
 
+        // the host part of the MoE cache ops that these nodes need, before they are recorded
+        if (moe_host) {
+            moe_next_node = i;
+            ggml_vk_moe_before(ctx, cgraph, i, i + ctx->num_additional_fused_ops, moe_flush);
+        }
+
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        bool submit = (ctx->moe.ramp > 0 && submitted_nodes + 1 >= (uint32_t) ctx->moe.ramp) ||
+                      (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
@@ -18907,6 +20683,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         if (submit && enqueued) {
             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
+            if (ctx->moe.ramp > 0) {
+                ctx->moe.ramp = ctx->moe.ramp >= 32 ? 0 : 2*ctx->moe.ramp;
+            }
         }
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
@@ -18917,10 +20696,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     ctx->last_total_flops = total_flops;
 
+    if (moe_host) {
+        moe_next_node = cgraph->n_nodes;
+        ggml_vk_moe_finish(ctx, moe_flush);
+        ctx->moe.prof.flush_reason = 'X';
+        moe_flush();
+        vk_moe_cur_ctx = nullptr;
+        ggml_vk_moe_prof_end(ctx, moe_t_start);
+    }
+
     if (vk_perf_logger_enabled) {
-        // End the command buffer and submit/wait
-        GGML_ASSERT(!ctx->compute_ctx.expired());
-        compute_ctx = ctx->compute_ctx.lock();
+        // End the command buffer and submit/wait (the MoE cache ops may have submitted it already)
+        compute_ctx = ggml_vk_get_compute_ctx(ctx);
         ggml_vk_ctx_end(compute_ctx);
 
         ggml_vk_submit(compute_ctx, ctx->fence);
@@ -18962,6 +20749,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     if (ctx->active_capture_graph) {
         vk_cached_graph * cap = ctx->active_capture_graph;
+        if (ctx->moe.capture != nullptr) {
+            vk_moe_program * prog = ctx->moe.capture;
+            prog->value_end = ctx->moe.value;
+            prog->prof_n_q  = ctx->moe.prof.n_q;
+            prog->prof_q_after_host.assign(ctx->moe.prof.q_after_host.begin(),
+                                           ctx->moe.prof.q_after_host.begin() + std::min<size_t>(prog->prof_n_q, ctx->moe.prof.q_after_host.size()));
+            if (!prog->ok) {
+                cap->disabled = true;
+            }
+            ctx->moe.capture = nullptr;
+            vk_moe_cap_ctx = nullptr;
+        }
         ctx->active_capture_graph = nullptr;
         ctx->descriptor_set_idx = saved_descriptor_set_idx;
         ctx->pipeline_descriptor_set_requirements = saved_descriptor_set_requirements;
@@ -18985,6 +20784,225 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     return ctx->device->device_lost ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
+}
+
+// The nodes after a ggml_internal_host_add that do not depend on it (e.g. the shared expert) move before it: the host
+// computes its share of the misses before the host_add is recorded, and the device computes these nodes meanwhile.
+// GGML_VK_MOE_HOIST=0 turns it off.
+static void ggml_vk_moe_hoist(ggml_cgraph * graph) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_VK_MOE_HOIST");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    static const int window = [] {
+        const char * env = getenv("GGML_VK_MOE_HOIST_WINDOW");
+        return env != nullptr ? std::max(1, atoi(env)) : 384;
+    }();
+    if (!enabled) {
+        return;
+    }
+    auto const pure_view = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+    };
+    auto const base = [](const ggml_tensor * t) {
+        return t->view_src ? t->view_src : t;
+    };
+    std::vector<ggml_tensor *> hoisted, kept;
+    // dep: the host_add and the nodes that stay after it, written: the memory they write in place, read: the memory they read
+    std::unordered_set<const ggml_tensor *> dep, written, read;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * add = graph->nodes[i];
+        if (add->op != GGML_OP_CUSTOM || !ggml_vk_moe_is(add, "ggml_internal_host_add")) {
+            continue;
+        }
+        hoisted.clear();
+        kept.clear();
+        dep.clear();
+        written.clear();
+        read.clear();
+        auto const keep = [&](ggml_tensor * t) {
+            dep.insert(t);
+            if (t->view_src != nullptr && !pure_view(t)) {
+                written.insert(base(t));
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (t->src[k] != nullptr) {
+                    read.insert(base(t->src[k]));
+                }
+            }
+        };
+        keep(add);
+        int j = i + 1;
+        for (; j < graph->n_nodes && j < i + 1 + window; ++j) {
+            ggml_tensor * t = graph->nodes[j];
+            if (t->op == GGML_OP_CUSTOM && ggml_vk_moe_is_any(t)) {
+                break; // the lookup of the next layer
+            }
+            bool d = false;
+            for (int k = 0; k < GGML_MAX_SRC && !d; ++k) {
+                const ggml_tensor * src = t->src[k];
+                d = src != nullptr && (dep.count(src) || dep.count(base(src)) || written.count(base(src)));
+            }
+            // a node that writes in place (KV cache, recurrent state) moves only if no node that stays reads or writes that memory
+            if (!d && t->view_src != nullptr && !pure_view(t)) {
+                d = written.count(base(t)) || read.count(base(t));
+            }
+            if (d) {
+                keep(t);
+                kept.push_back(t);
+            } else {
+                hoisted.push_back(t);
+            }
+        }
+        if (hoisted.empty()) {
+            continue;
+        }
+        int k = i;
+        for (ggml_tensor * t : hoisted) {
+            graph->nodes[k++] = t;
+        }
+        graph->nodes[k++] = add;
+        for (ggml_tensor * t : kept) {
+            graph->nodes[k++] = t;
+        }
+        GGML_ASSERT(k == j);
+        i += (int) hoisted.size();
+    }
+}
+
+// The lookup of a MoE layer (its router, the cache ops and the host call) moves before the nodes of the layer that it
+// does not depend on (e.g. the attention of a layer whose experts read the residual from before the attention): the
+// host gets the fill lists and the arguments of the call earlier, and the device computes those nodes while the host
+// computes its share of the misses. Only the order changes, the results are the same.
+// GGML_VK_MOE_LIFT=0 turns it off.
+static void ggml_vk_moe_lift(ggml_cgraph * graph) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_VK_MOE_LIFT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    auto const pure_view = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+    };
+    auto const base = [](const ggml_tensor * t) {
+        return t->view_src ? t->view_src : t;
+    };
+    // the memory a node writes: its own, or for an in-place op or a view that is written, the memory of its base
+    auto const writes = [&](const ggml_tensor * t) {
+        return (t->view_src != nullptr && !pure_view(t)) ? t->view_src : t;
+    };
+
+    std::unordered_map<const ggml_tensor *, int> pos;
+    std::vector<char> in_s;
+    std::vector<ggml_tensor *> moved, rest;
+    int w0 = 0;
+    for (int h = 0; h < graph->n_nodes; ++h) {
+        ggml_tensor * call = graph->nodes[h];
+        if (call->op != GGML_OP_CUSTOM) {
+            continue;
+        }
+        if (ggml_vk_moe_is(call, "ggml_internal_host_add")) {
+            w0 = h + 1;
+            continue;
+        }
+        if (!ggml_vk_moe_is(call, "ggml_internal_host_call") || h - w0 < 2) {
+            continue;
+        }
+        const int n = h - w0 + 1;
+        pos.clear();
+        for (int j = w0; j <= h; ++j) {
+            pos[graph->nodes[j]] = j - w0;
+        }
+        in_s.assign(n, 0);
+        in_s[n - 1] = 1;
+        // the cache ops of the layer come along, so that the fill lists are copied with the call
+        for (int j = w0; j < h; ++j) {
+            if (graph->nodes[j]->op == GGML_OP_CUSTOM && ggml_vk_moe_is_any(graph->nodes[j])) {
+                in_s[j - w0] = 1;
+            }
+        }
+        // everything they need within the window, through sources and the bases of views
+        for (int j = n - 1; j >= 0; --j) {
+            if (!in_s[j]) {
+                continue;
+            }
+            const ggml_tensor * t = graph->nodes[w0 + j];
+            for (int k = 0; k <= GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = k < GGML_MAX_SRC ? t->src[k] : t->view_src;
+                for (; src != nullptr; src = src->view_src) {
+                    auto it = pos.find(src);
+                    if (it != pos.end() && it->second < j) {
+                        in_s[it->second] = 1;
+                    }
+                }
+            }
+        }
+        // a node that stays must not write what a node that moves before it reads or writes, nor read what it writes
+        bool ok = true;
+        int n_moved = 0;
+        for (int p = 0; p < n && ok; ++p) {
+            if (in_s[p]) {
+                n_moved++;
+                continue;
+            }
+            const ggml_tensor * t = graph->nodes[w0 + p];
+            if (pure_view(t)) {
+                continue; // reads and writes nothing (its users are checked)
+            }
+            const ggml_tensor * tw = writes(t);
+            for (int q = p + 1; q < n && ok; ++q) {
+                if (!in_s[q] || pure_view(graph->nodes[w0 + q])) {
+                    continue;
+                }
+                const ggml_tensor * s = graph->nodes[w0 + q];
+                const ggml_tensor * sw = writes(s);
+                if (base(tw) == base(sw)) {
+                    ok = false;
+                }
+                for (int k = 0; k < GGML_MAX_SRC && ok; ++k) {
+                    if (s->src[k] != nullptr && base(s->src[k]) == base(tw)) {
+                        ok = false;
+                    }
+                    if (t->src[k] != nullptr && base(t->src[k]) == base(sw)) {
+                        ok = false;
+                    }
+                }
+                static const bool lift_log3 = getenv("GGML_VK_MOE_LIFT_LOG") != nullptr;
+                if (!ok && lift_log3) {
+                    GGML_LOG_INFO("moe_lift: %s: %s (%s) stays and conflicts with %s (%s) that would move\n", call->name,
+                        t->name, ggml_op_desc(t), s->name, ggml_op_desc(s));
+                }
+            }
+        }
+        if (!ok || n_moved == n) {
+            static const bool lift_log2 = getenv("GGML_VK_MOE_LIFT_LOG") != nullptr;
+            if (lift_log2) {
+                GGML_LOG_INFO("moe_lift: %s: window %d..%d not moved (%s)\n", call->name, w0, h, ok ? "nothing to move" : "memory conflict");
+            }
+            w0 = h + 1;
+            continue;
+        }
+        static const bool lift_log = getenv("GGML_VK_MOE_LIFT_LOG") != nullptr;
+        if (lift_log) {
+            GGML_LOG_INFO("moe_lift: %s: window %d..%d, %d of %d nodes move before %d others\n", call->name, w0, h, n_moved, n, n - n_moved);
+        }
+        moved.clear();
+        rest.clear();
+        for (int p = 0; p < n; ++p) {
+            (in_s[p] ? moved : rest).push_back(graph->nodes[w0 + p]);
+        }
+        int k = w0;
+        for (ggml_tensor * t : moved) {
+            graph->nodes[k++] = t;
+        }
+        for (ggml_tensor * t : rest) {
+            graph->nodes[k++] = t;
+        }
+        GGML_ASSERT(k == h + 1);
+        w0 = h + 1;
+    }
 }
 
 void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
@@ -19164,6 +21182,93 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rope_view_set_rows_pattern)) {
             continue;
         }
+        // A hyper-connection write and the read of its result, or a read and its norm: pull the chain together
+        // (past view nodes and independent nodes in between) so that the HC fusions see consecutive nodes.
+        if (graph->nodes[first_unused]->op == GGML_OP_DSV4_HC_POST || graph->nodes[first_unused]->op == GGML_OP_DSV4_HC_PRE) {
+            const int lookahead = 16;
+            auto const &find_user = [&](int from, const ggml_tensor * t, ggml_op op) -> int {
+                for (int j = from + 1; j < std::min(graph->n_nodes, from + lookahead); ++j) {
+                    if (!used[j] && graph->nodes[j]->op == op && graph->nodes[j]->src[0] == t) {
+                        return j;
+                    }
+                }
+                return -1;
+            };
+            std::vector<int> chain = { first_unused };
+            if (graph->nodes[first_unused]->op == GGML_OP_DSV4_HC_POST) {
+                const int p = find_user(first_unused, graph->nodes[first_unused], GGML_OP_DSV4_HC_PRE);
+                if (p >= 0) {
+                    chain.push_back(p);
+                }
+            }
+            if (graph->nodes[chain.back()]->op == GGML_OP_DSV4_HC_PRE) {
+                const int r = find_user(chain.back(), graph->nodes[chain.back()], GGML_OP_RMS_NORM);
+                const int m = r >= 0 ? find_user(r, graph->nodes[r], GGML_OP_MUL) : -1;
+                if (m >= 0) {
+                    chain.push_back(r);
+                    chain.push_back(m);
+                } else if (chain.size() > 1) {
+                    chain.pop_back();
+                }
+            }
+            bool movable = chain.size() > 1 && chain.back() - first_unused + 1 > (int) chain.size();
+            std::vector<int> empty_deps;
+            if (movable) {
+                for (int k = first_unused + 1; k < chain.back() && movable; ++k) {
+                    if (used[k] || std::find(chain.begin(), chain.end(), k) != chain.end()) {
+                        continue;
+                    }
+                    bool dep = false;
+                    for (int c : chain) {
+                        dep = dep || is_src_of(graph->nodes[c], graph->nodes[k]);
+                    }
+                    if (dep) {
+                        if (is_empty(graph->nodes[k])) {
+                            empty_deps.push_back(k); // a view the chain reads: placed before it
+                        } else {
+                            movable = false;
+                        }
+                    }
+                }
+            }
+            if (movable) {
+                ggml_tensor * last = graph->nodes[chain.back()];
+                std::set<ggml_tensor *> seen;
+                for (int c : chain) {
+                    for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                        ggml_tensor * src = graph->nodes[c]->src[s];
+                        if (src && seen.insert(src).second) {
+                            params->add_alloc_dep(params->user_data, src, last);
+                        }
+                    }
+                    seen.insert(graph->nodes[c]);
+                }
+                for (int k : empty_deps) {
+                    new_order.push_back(graph->nodes[k]);
+                    used_node_set.insert(graph->nodes[k]);
+                    used[k] = true;
+                }
+                for (int c : chain) {
+                    new_order.push_back(graph->nodes[c]);
+                    used_node_set.insert(graph->nodes[c]);
+                    used[c] = true;
+                }
+                while (first_unused < graph->n_nodes && used[first_unused]) {
+                    first_unused++;
+                }
+                continue;
+            }
+        }
+        if (match_pattern(hc_post_pre_rms_norm_mul_pattern, first_unused)) {
+            add_pattern_alloc_deps((int) hc_post_pre_rms_norm_mul_pattern.size(), first_unused + (int) hc_post_pre_rms_norm_mul_pattern.size() - 1);
+            keep_pattern(hc_post_pre_rms_norm_mul_pattern);
+            continue;
+        }
+        if (match_pattern(hc_pre_rms_norm_mul_pattern, first_unused)) {
+            add_pattern_alloc_deps((int) hc_pre_rms_norm_mul_pattern.size(), first_unused + (int) hc_pre_rms_norm_mul_pattern.size() - 1);
+            keep_pattern(hc_pre_rms_norm_mul_pattern);
+            continue;
+        }
         if (match_pattern(hc_post_gate_pattern, first_unused)) {
             add_pattern_alloc_deps((int) hc_post_gate_pattern.size(), first_unused + (int) hc_post_gate_pattern.size() - 1);
             keep_pattern(hc_post_gate_pattern);
@@ -19191,7 +21296,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // that we support (e.g. RMS_NORM + MUL).
         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
-        const int NUM_TO_CHECK = 20;
+        // GGML_VK_GRAPH_LOOKAHEAD: how far ahead independent nodes are pulled into the current set (default 20)
+        static const int NUM_TO_CHECK = getenv("GGML_VK_GRAPH_LOOKAHEAD") ? std::max(2, atoi(getenv("GGML_VK_GRAPH_LOOKAHEAD"))) : 20;
         // Returns false if the anchor should wait for a later set.
         auto const &place_epilogue = [&](int anchor) {
             const vk_epilogue_planner::result r = epilogue_planner.plan(anchor, { used, current_set, first_unused });
@@ -19241,7 +21347,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
-                match_pattern(hc_post_sigmoid_gate_pattern, j)) {
+                match_pattern(hc_post_sigmoid_gate_pattern, j) ||
+                // a hyper-connection write or read starts its own chain (see above), to be fused
+                graph->nodes[j]->op == GGML_OP_DSV4_HC_PRE || graph->nodes[j]->op == GGML_OP_DSV4_HC_POST) {
                 continue;
             }
             bool ok = true;
@@ -19259,6 +21367,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     ok = false;
                     break;
                 }
+            }
+            // the nodes after a MoE cache op that waits for its inputs stay after it: the host part starts as early as possible
+            if (!ok && ggml_vk_moe_needs_host(graph->nodes[j])) {
+                break;
             }
             if (ok) {
                 current_set.push_back(j);
@@ -19434,6 +21546,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
     }
+
+    ggml_vk_moe_hoist(graph);
+    ggml_vk_moe_lift(graph);
 }
 
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -20232,10 +22347,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 // hc is hardcoded to 4 in the shaders. ggml only constrains it
                 // to 4 for COMB, so PRE/POST have to be checked here.
-                if (op->op == GGML_OP_DSV4_HC_PRE && op->src[0]->ne[1] != 4) {
+                // 3 streams: non-gated pre and post with comb only
+                if (op->op == GGML_OP_DSV4_HC_PRE && op->src[0]->ne[1] != 4 &&
+                    !(op->src[0]->ne[1] == 3 && ggml_get_op_params_i32(op, 1) == 0)) {
                     return false;
                 }
-                if (op->op == GGML_OP_DSV4_HC_POST && op->src[1]->ne[1] != 4) {
+                if (op->op == GGML_OP_DSV4_HC_POST && op->src[1]->ne[1] != 4 &&
+                    !(op->src[1]->ne[1] == 3 && op->src[3] != nullptr)) {
                     return false;
                 }
                 if (op->op == GGML_OP_DSV4_HC_COMB) {
@@ -20336,6 +22454,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
+                if (ggml_vk_moe_is_any(op)) {
+                    return ggml_vk_moe_supported(device, op);
+                }
                 // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
                 // list size.
                 if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
@@ -20669,6 +22790,10 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
     return features + 1;
 }
 
+static bool ggml_backend_vk_internal_cache_fill_pageable(void) {
+    return true;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
     if (strcmp(name, "ggml_backend_get_features") == 0) {
@@ -20699,6 +22824,10 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
+    }
+    // ggml_internal_cache_fill reads the host rows on the host, from any memory that the CPU reads (see ggml_vk_moe_cache_fill_process)
+    if (strcmp(name, "ggml_backend_internal_cache_fill_pageable") == 0) {
+        return (void *) ggml_backend_vk_internal_cache_fill_pageable;
     }
     return nullptr;
 }

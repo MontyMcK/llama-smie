@@ -856,6 +856,8 @@ void process_shaders() {
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+    string_to_spv("hc_pre_rms_norm_f32", "hc_pre_rms_norm.comp", {});
+    string_to_spv("hc_post_pre_rms_norm_f32", "hc_post_pre_rms_norm.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
@@ -864,6 +866,10 @@ void process_shaders() {
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+
+    string_to_spv("moe_cache_assign", "moe_cache_assign.comp", {});
+    string_to_spv("moe_cache_book",   "moe_cache_book.comp",   {});
+    string_to_spv("moe_host_add",     "moe_host_add.comp",     {});
 
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"DST_TYPE", "float"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"DST_TYPE", "float"}, {"USE_SUBGROUPS", "1"}}));

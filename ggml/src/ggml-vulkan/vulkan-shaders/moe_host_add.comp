@@ -1,0 +1,50 @@
+#version 450
+
+// ggml_internal_host_add (see ggml-cuda/internal-ops.cu): dst += host, in place, for the rows that the function of a
+// ggml_internal_host_call left in host memory. Nothing is added if the ticket (the result of the call) is 0, and with
+// rows, only the rows k with rows[k] >= 0. The host memory has the layout of dst (contiguous F32 rows of ne0).
+// grid: [chunks of a row, rows]
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter
+{
+    uint off_dst;    // offsets from the descriptors, in elements
+    uint off_host;
+    uint off_rows;
+    uint off_ticket;
+    uint ne0;
+    uint nrows;
+    uint has_rows;
+    uint vec4s;      // 1: 4 elements per invocation, ne0 % 4 == 0 and off_dst, off_host % 4 == 0
+} p;
+
+layout (binding = 0)          buffer D  { float data_d[];  };
+layout (binding = 0)          buffer D4 { vec4  data_d4[]; };
+layout (binding = 1) readonly buffer H  { float data_h[];  };
+layout (binding = 1) readonly buffer H4 { vec4  data_h4[]; };
+layout (binding = 2) readonly buffer R  { int   data_r[];  };
+layout (binding = 3) readonly buffer T  { int   data_t[];  };
+
+void main() {
+    const uint k = gl_WorkGroupID.y;
+    const uint i = gl_GlobalInvocationID.x;
+
+    if (k >= p.nrows || data_t[p.off_ticket] == 0 || (p.has_rows != 0 && data_r[p.off_rows + k] < 0)) {
+        return;
+    }
+
+    // 4 elements per load: the reads of the host memory are bound by their latency
+    if (p.vec4s != 0) {
+        const uint n4 = p.ne0 / 4;
+        if (i < n4) {
+            const uint j = p.off_dst/4  + k*n4 + i;
+            const uint h = p.off_host/4 + k*n4 + i;
+            data_d4[j] = data_d4[j] + data_h4[h];
+        }
+    } else if (i < p.ne0) {
+        const uint j = p.off_dst  + k*p.ne0 + i;
+        const uint h = p.off_host + k*p.ne0 + i;
+        data_d[j] = data_d[j] + data_h[h];
+    }
+}

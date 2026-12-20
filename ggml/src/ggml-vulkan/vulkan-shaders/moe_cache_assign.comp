@@ -1,0 +1,293 @@
+#version 450
+
+// The internal op ggml_internal_cache_assign: give a cache slot to each selected expert of layer il.
+// Port of cache_assign in ggml/src/ggml-cuda/internal-ops.cu, same results bit for bit (see moe_cache.glsl for the state).
+// ids I32 [n_used, n_tokens] -> dst I32 [n_ids, 4] (5 with a share, has_carry != 0):
+//   plane 0: the slot of each selected expert (n_slots + z for an expert left to the host, one of the n_zero slots)
+//   plane 1: the expert to copy to that slot at the first use of a copied expert, -1 elsewhere
+//   plane 2: the slot if the expert was cached, else -1
+//   plane 3: the slot if the expert is copied, else -1
+//   plane 4: (share) the expert if it is left to the host, else -1
+// A miss takes an empty slot, else the least recently used slot of each class list with the max age/2^class
+// (the selected experts of the layer keep their slots). The CRF and the list position of the hits, the clock and the
+// counters are left to ggml_internal_cache_book, which must run before the next assign on the same state.
+// One workgroup: the list updates are serial on invocation 0, invocation c < n_class walks list c for the victim.
+
+#include "moe_cache.glsl"
+
+#define WG_SIZE 64
+// shared pool, carved at run time as CUDA's dynamic shared memory: 2*n_expert + 5*n_ids ints (supports_op checks it)
+#define SMEM_INTS 6144
+#define SHARE_MAX_TOKENS 8
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+shared int     smem[SMEM_INTS];
+shared int     sh_n_uniq;
+shared int     sh_n_miss;
+shared int     sh_n_host; // the misses left to the host are the first ones of s_miss
+shared int     sh_vs[WG_SIZE];     // candidate slot of each class list, -1 if none
+shared int64_t sh_vscore[WG_SIZE]; // its score, -1 if no candidate
+shared bool    sh_vempty[WG_SIZE]; // the candidate is an empty slot
+
+// views of smem
+uint o_slot;  // [n_expert] slot of each expert, -2 if not selected, -1 if a miss without a slot yet
+uint o_first; // [n_expert] 1 + index of the expert in s_uniq, 0 if not selected
+uint o_uniq;  // [n_ids] selected experts in the order of their first use
+uint o_pos;   // [n_ids] index in ids of the first use
+uint o_miss;  // [n_ids] misses, as indices in s_uniq
+uint o_ids;   // [n_ids]
+uint o_copy;  // [n_ids] 1 if the expert of s_uniq got a slot and is copied by this assign
+
+#define S_SLOT(e)  smem[o_slot  + uint(e)]
+#define S_FIRST(e) smem[o_first + uint(e)]
+#define S_UNIQ(k)  smem[o_uniq  + uint(k)]
+#define S_POS(k)   smem[o_pos   + uint(k)]
+#define S_MISS(i)  smem[o_miss  + uint(i)]
+#define S_IDS(i)   smem[o_ids   + uint(i)]
+#define S_COPY(k)  smem[o_copy  + uint(k)]
+
+// index of the lowest set bit, 64 if none (the CUDA kernel: x == 0 ? 64 : __ffsll(x) - 1)
+int lsb64(const uint64_t x) {
+    const uint lo = uint(x & 0xffffffffUL);
+    const uint hi = uint(x >> 32);
+    return lo != 0u ? findLSB(lo) : hi != 0u ? 32 + findLSB(hi) : 64;
+}
+
+void sync_all() {
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    o_slot  = 0u;
+    o_first = o_slot  + uint(n_expert);
+    o_uniq  = o_first + uint(n_expert);
+    o_pos   = o_uniq  + uint(n_ids);
+    o_miss  = o_pos   + uint(n_ids);
+    o_ids   = o_miss  + uint(n_ids);
+    o_copy  = o_ids   + uint(n_ids);
+
+    const int map_l = il*n_expert; // row of the layer in map, crf and last_use
+
+    for (int e = int(tid); e < n_expert; e += WG_SIZE) {
+        S_SLOT(e)  = -2;
+        S_FIRST(e) = 0;
+    }
+    sync_all();
+
+    for (int i = int(tid); i < n_ids; i += WG_SIZE) {
+        const int e = data_ids[off_ids + uint(i)];
+        S_IDS(i)  = e;
+        S_SLOT(e) = data_map[off_map + uint(map_l + e)];
+    }
+    sync_all();
+
+    if (tid == 0u) {
+        int n = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int e = S_IDS(i);
+            if (S_FIRST(e) == 0) {
+                S_UNIQ(n) = e;
+                S_POS(n)  = i;
+                S_COPY(n) = 0;
+                S_FIRST(e) = ++n;
+            }
+        }
+        sh_n_uniq = n;
+    }
+    sync_all();
+
+    const int n_uniq = sh_n_uniq;
+
+    // the CRF of the misses, the hits are left to the book op
+    for (int k = int(tid); k < n_uniq; k += WG_SIZE) {
+        if (S_SLOT(S_UNIQ(k)) < 0) {
+            cache_use(map_l + S_UNIQ(k));
+        }
+    }
+    sync_all();
+
+    if (tid == 0u) {
+        int n     = 0;
+        int n_hit = 0;
+        for (int k = 0; k < n_uniq; ++k) {
+            const int s = S_SLOT(S_UNIQ(k));
+            if (s < 0) {
+                S_MISS(n++) = k;
+            } else {
+                log_set(3 + 2*n_hit + 0, S_UNIQ(k));
+                log_set(3 + 2*n_hit + 1, s);
+                n_hit++;
+            }
+        }
+
+        // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
+        int n_keep = 0;
+        if (has_carry != 0) {
+            const uint64_t acc = uint64_t(n)*uint64_t(n_filled_get() == n_slots ? share_q : 0u) + uint64_t(uint(data_carry[off_carry + uint(il)]));
+            data_carry[off_carry + uint(il)] = int(uint(acc & 0xffffUL));
+            n_keep = int(min(acc >> 16, uint64_t(n)));
+        }
+        if (n_keep > 0) {
+            // the misses with the lowest CRF, all the misses are used at the same clock
+            for (int i = 1; i < n; ++i) {
+                const int   k     = S_MISS(i);
+                const int   e     = S_UNIQ(k);
+                const float crf_e = crf_get(map_l + e);
+                int j = i;
+                for (; j > 0; --j) {
+                    const int   e_j   = S_UNIQ(S_MISS(j - 1));
+                    const float crf_j = crf_get(map_l + e_j);
+                    if (!(crf_j > crf_e || (crf_j == crf_e && e_j > e))) {
+                        break;
+                    }
+                    S_MISS(j) = S_MISS(j - 1);
+                }
+                S_MISS(j) = k;
+            }
+            // each gets one of the n_zero slots after the cached ones that its tokens do not use yet, a miss that gets none is copied
+            const int n_used = n_ids/n_tokens;
+            uint64_t token_zero[SHARE_MAX_TOKENS];
+            for (int t = 0; t < SHARE_MAX_TOKENS; ++t) {
+                token_zero[t] = 0UL;
+            }
+            for (int i = 0; i < n_keep; ) {
+                const int e = S_UNIQ(S_MISS(i));
+                uint64_t used = 0UL;
+                for (int k = 0; k < n_ids; ++k) {
+                    if (S_IDS(k) == e) {
+                        used |= token_zero[k/n_used];
+                    }
+                }
+                const int z = lsb64(~used);
+                if (z >= n_zero) {
+                    n_keep--;
+                    const int t = S_MISS(i);
+                    S_MISS(i)      = S_MISS(n_keep);
+                    S_MISS(n_keep) = t;
+                    continue;
+                }
+                for (int k = 0; k < n_ids; ++k) {
+                    if (S_IDS(k) == e) {
+                        token_zero[k/n_used] |= uint64_t(1) << z;
+                    }
+                }
+                S_SLOT(e) = n_slots + z;
+                i++;
+            }
+        }
+
+        // the copied misses in expert order, so that consecutive experts often get consecutive slots
+        for (int i = n_keep + 1; i < n; ++i) {
+            const int k = S_MISS(i);
+            int j = i;
+            for (; j > n_keep && S_UNIQ(S_MISS(j - 1)) > S_UNIQ(k); --j) {
+                S_MISS(j) = S_MISS(j - 1);
+            }
+            S_MISS(j) = k;
+        }
+        sh_n_miss = n;
+        sh_n_host = n_keep;
+    }
+    sync_all();
+
+    const int n_miss = sh_n_miss;
+    const int n_host = sh_n_host;
+
+    for (int i = n_host; i < n_miss; ++i) {
+        // the victim: invocation c < n_class takes the least recently used slot of list c not selected by this layer
+        if (tid < uint(n_class)) {
+            const int c = int(tid);
+            int s = head_of(c);
+            for (; s >= 0; s = next_of(s)) {
+                const int key = key_of(s);
+                if (key < 0 || key / n_expert != il || S_SLOT(key % n_expert) == -2) {
+                    break;
+                }
+            }
+            int64_t score = -1; // no candidate
+            bool    empty = false;
+            if (s >= 0) {
+                const int key = key_of(s);
+                empty = key < 0;
+                if (!empty) {
+                    // age/2^class, times 2^(n_class - 1)
+                    score = (clock_get(key / n_expert) - last_use_get(key)) << (n_class - 1 - c);
+                }
+            }
+            sh_vs[c]     = s;
+            sh_vscore[c] = score;
+            sh_vempty[c] = empty;
+        }
+        sync_all();
+
+        if (tid == 0u) {
+            // the empty slot of the lowest class, else the max score, the lower class on ties
+            int     v     = -1;
+            int64_t score = -1;
+            bool    found = false;
+            for (int c = 0; c < n_class; ++c) {
+                if (sh_vempty[c]) {
+                    v     = sh_vs[c];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                for (int c = 0; c < n_class; ++c) {
+                    if (sh_vscore[c] > score) {
+                        score = sh_vscore[c];
+                        v     = sh_vs[c];
+                    }
+                }
+                if (score < 0) {
+                    v = -1;
+                }
+            }
+
+            const int k = S_MISS(i);
+            const int e = S_UNIQ(k);
+            if (v >= 0) {
+                const int old = key_of(v);
+                if (old >= 0) {
+                    data_map[off_map + uint(old)] = -1;
+                } else {
+                    n_filled_set(n_filled_get() + 1);
+                }
+                set_key_of(v, map_l + e);
+                data_map[off_map + uint(map_l + e)] = v;
+                S_SLOT(e) = v;
+                cache_move(v, cache_class_of(map_l + e));
+                S_COPY(k) = 1;
+                log_set(3 + 2*(n_uniq - n_miss + i - n_host) + 0, e);
+                log_set(3 + 2*(n_uniq - n_miss + i - n_host) + 1, v);
+            }
+        }
+        sync_all();
+    }
+
+    for (int i = int(tid); i < n_ids; i += WG_SIZE) {
+        const int  e      = S_IDS(i);
+        const int  s      = S_SLOT(e);
+        const int  k      = S_FIRST(e) - 1;
+        const bool host   = s >= n_slots;
+        const bool copied = S_COPY(k) != 0;
+        data_dst[off_dst + uint(i)]           = s;
+        data_dst[off_dst + uint(n_ids + i)]   = copied && S_POS(k) == i ? e : -1;
+        data_dst[off_dst + uint(2*n_ids + i)] = copied || host ? -1 : s;
+        data_dst[off_dst + uint(3*n_ids + i)] = copied ? s : -1;
+        if (has_carry != 0) {
+            data_dst[off_dst + uint(4*n_ids + i)] = host ? e : -1;
+        }
+    }
+
+    if (tid == 0u) {
+        log_set(0, n_uniq - n_miss);
+        log_set(1, n_miss - n_host);
+        log_set(2, n_tokens);
+    }
+}

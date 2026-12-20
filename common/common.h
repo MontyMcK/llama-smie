@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
 #include <new>
 
 #if defined(__APPLE__)
@@ -434,7 +435,19 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        // S.M.I.E fix (ggml-org/llama.cpp#35291): ngram drafters also need recurrent snapshots, or a partial accept of a
+        // draft longer than n_rs_seq falls back to the checkpoint + full replay path on hybrid models (NemoChonk)
+        uint32_t rs_max = needs_rs_seq ? (uint32_t) std::max(0, draft.n_max) : 0u;
+        for (auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  rs_max = std::max<uint32_t>(rs_max, (uint32_t) ngram_simple.size_m);  break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   rs_max = std::max<uint32_t>(rs_max, (uint32_t) ngram_map_k.size_m);   break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: rs_max = std::max<uint32_t>(rs_max, (uint32_t) ngram_map_k4v.size_m); break;
+                default: break;
+            }
+        }
+        if (const char * e = std::getenv("LLAMA_RS_SEQ_OVERRIDE")) { rs_max = (uint32_t) std::max(0, std::atoi(e)); }
+        return rs_max;
     }
 };
 

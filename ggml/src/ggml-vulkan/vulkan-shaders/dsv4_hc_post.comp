@@ -45,10 +45,11 @@ layout(binding = 2, std430) readonly buffer P { float data_p[]; };
 layout(binding = 3, std430) readonly buffer C { float data_c[]; };
 layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
 
-const uint hc = 4;
+// the number of streams, at most 4
+layout(constant_id = 2) const uint hc = 4;
 
-shared float post_s[hc];
-shared float comb_s[hc * hc];
+shared float post_s[4];
+shared float comb_s[16];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -59,8 +60,8 @@ void main() {
         post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
     }
     if (HAS_COMB == 1 && tid < hc * hc) {
-        const uint idst = tid & 3;
-        const uint isrc = tid >> 2;
+        const uint idst = tid % hc;
+        const uint isrc = tid / hc;
         comb_s[tid] = data_c[c_offset + idst * nbc0 + isrc * nbc1 + it * nbc2];
     }
     barrier();
@@ -75,7 +76,7 @@ void main() {
 
     const uint rb = r_offset + i0 * nbr0 + it * nbr2;
 
-    float r[hc];
+    float r[4];
     [[unroll]]
     for (uint isrc = 0; isrc < hc; ++isrc) {
         r[isrc] = data_r[rb + isrc * nbr1];

@@ -35,9 +35,10 @@ layout(binding = 0, std430) readonly buffer X { float data_x[]; };
 layout(binding = 1, std430) readonly buffer W { float data_w[]; };
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
 
-const uint hc = 4;
+// the number of streams, at most 4
+layout(constant_id = 2) const uint hc = 4;
 
-shared float w[hc];
+shared float w[4];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;

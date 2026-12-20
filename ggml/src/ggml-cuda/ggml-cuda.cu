@@ -4068,12 +4068,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_PRE:
+            // weights shared by all tokens (ne[1] == 1 for several tokens) are not handled by the CUDA kernels
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
-                op->src[0]->type == op->type && op->src[1]->type == op->type;
+                op->src[0]->type == op->type && op->src[1]->type == op->type &&
+                (ggml_get_op_params_i32(op, 1) != 0 || op->src[1]->ne[1] == op->src[0]->ne[2]);
         case GGML_OP_DSV4_HC_POST:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
-                (op->src[3] == nullptr || op->src[3]->type == op->type);
+                (op->src[3] == nullptr || op->src[3]->type == op->type) &&
+                op->src[2]->ne[1] == op->src[0]->ne[1] && (op->src[3] == nullptr || op->src[3]->ne[2] == op->src[0]->ne[1]);
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

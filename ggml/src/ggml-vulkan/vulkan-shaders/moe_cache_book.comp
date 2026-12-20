@@ -1,0 +1,63 @@
+#version 450
+
+// The internal op ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in
+// place on lru: the CRF of the hits, the list position (class) of the hits and then of the misses, the clock, the counters.
+// Port of cache_book in ggml/src/ggml-cuda/internal-ops.cu, same results bit for bit (tests/test-moe-cache-ops.cpp,
+// cache_ref::book, is the reference; moe_cache.glsl has the state). Must run after the assign and before the next
+// assign on the same state.
+//
+// One workgroup. The hits and the misses of the log are distinct experts of layer il, so the CRF updates of the hits
+// are independent; each invocation also computes the class of its entry (from its own updated CRF) into shared memory,
+// and invocation 0 then moves the slots in log order, a chunk of WG_SIZE entries at a time. The lists, the clock and the
+// log are written only by invocation 0, and an invocation reads back only the CRF that it wrote itself.
+// The result is the one of CUDA (all the uses, then all the moves in log order): a move does not read or write the
+// CRF, and the class of an entry depends only on the CRF of its own key.
+
+#include "moe_cache.glsl"
+
+#define WG_SIZE 256
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+shared int s_class[WG_SIZE];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+
+    const int n_hit  = log_get(0);
+    const int n_miss = log_get(1);
+    // a valid assign logs at most n_log entries, the bound only keeps a broken state in bounds
+    const int n_all  = clamp(n_hit + n_miss, 0, n_log);
+
+    // every invocation has read the counters (and, below, the clock) before invocation 0 changes them
+    barrier();
+
+    for (int base = 0; base < n_all; base += WG_SIZE) {
+        const int k = base + tid;
+        if (k < n_all) {
+            const int key = il*n_expert + log_get(3 + 2*k);
+            if (k < n_hit) {
+                cache_use(key);
+            }
+            s_class[tid] = cache_class_of(key);
+        }
+        barrier();
+
+        if (tid == 0) {
+            const int n = min(WG_SIZE, n_all - base);
+            for (int j = 0; j < n; ++j) {
+                cache_move(log_get(3 + 2*(base + j) + 1), s_class[j]);
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0) {
+        clock_set(il,          clock_get(il)          + int64_t(log_get(2)));
+        clock_set(n_layer + 0, clock_get(n_layer + 0) + int64_t(n_hit));
+        clock_set(n_layer + 1, clock_get(n_layer + 1) + int64_t(n_miss));
+        log_set(0, 0);
+        log_set(1, 0);
+        log_set(2, 0);
+    }
+}

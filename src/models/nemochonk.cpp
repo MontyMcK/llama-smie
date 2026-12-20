@@ -1,6 +1,14 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include <cstdlib>
+
+// LLAMA_NEMOCHONK_HC_MATMUL=1: the graph as before (streams [n_stream, n_embd*n_tokens] mixed with matmuls,
+// ggml_cont before the gate in the GDP layers), for A/B comparisons
+static bool nemochonk_legacy_graph() {
+    static const bool legacy = getenv("LLAMA_NEMOCHONK_HC_MATMUL") != nullptr && atoi(getenv("LLAMA_NEMOCHONK_HC_MATMUL")) != 0;
+    return legacy;
+}
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -238,21 +246,52 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto * x = build_inp_embd(model.tok_embd);
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    // the streams are kept as [n_embd, n_stream, n_tokens], so that a read is one hc_pre and a write one hc_post
+    // (one kernel each instead of a matmul with k = 3 and, for a write, a second matmul and an add).
+    const bool hc_matmul = nemochonk_legacy_graph();
+    auto * streams = hc_matmul ?
+        ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1) :
+        ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        if (hc_matmul) {
+            auto * sum = build_lora_mm(weights, streams);
+            return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        }
+        // sum[i, t] = sum_s weights[s]*streams[i, s, t]
+        // (weights [n_stream] is [n_stream, 1]: the same for all tokens)
+        auto * sum = ggml_dsv4_hc_pre(ctx0, streams, weights);
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
-        auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
-        auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        if (hc_matmul) {
+            auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+            auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+            streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+            return;
+        }
+        // streams[i, d, t] = update[i, t]*weights[d] + sum_s streams[i, s, t]*mix[s, d]
+        // (mix[s, d] = mix->data[s + n_stream*d], the k-major layout of the matmul; hc_post reads comb[d, s])
+        auto * u = ggml_reshape_2d(ctx0, update, n_embd, n_tokens);
+        streams = ggml_dsv4_hc_post(ctx0, u, streams, weights, ggml_transpose(ctx0, mix));
     };
+
+    // the routed experts of a layer read the shortcut, which is read before the attention: they are built before it, so
+    // that the MoE cache looks up the experts and the host computes its share of the misses while the device computes the
+    // attention (the backend moves the nodes that do not need the CPU share before ggml_internal_host_add).
+    // LLAMA_NEMOCHONK_MOE_EARLY=0 builds them after the attention, as before.
+    static const bool moe_early = [] {
+        const char * env = getenv("LLAMA_NEMOCHONK_MOE_EARLY");
+        return env == nullptr || atoi(env) != 0;
+    }();
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+        ggml_tensor * latent = nullptr;
+        if (moe_early && shortcut && l.ffn_norm) {
+            latent = build_moe_routed(shortcut, il);
+        }
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
         if (hparams.is_recr(il)) {
@@ -263,7 +302,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         write(l.hc_attn_mix, l.hc_attn_write, cur);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
-            if (shortcut) {
+            if (latent) {
+                cur = build_moe_shared(cur, latent, il);
+            } else if (shortcut) {
                 cur = build_moe(cur, shortcut, il);
             } else {
                 cur = build_ffn(cur,
@@ -317,6 +358,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+    return build_moe_shared(x, build_moe_routed(routed, il), il);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_moe_routed(ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
@@ -331,7 +376,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
-    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    return build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_moe_shared(ggml_tensor * x, ggml_tensor * latent, int il) {
+    const auto & l = model.layers[il];
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr,
             nullptr,          nullptr,
@@ -420,9 +469,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
-    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
-    out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
+    if (nemochonk_legacy_graph()) {
+        out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+        out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
+        out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
+    } else {
+        // the gate multiplies the strided view directly, its result is contiguous (no ggml_cont first)
+        out = ggml_mul(ctx0, out, ggml_reshape_3d(ctx0, ggml_silu(ctx0, build_lora_mm(l.wg, x)), v, h, n_tokens));
+        out = ggml_rms_norm(ctx0, out, hparams.f_norm_rms_eps);
+    }
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);
 }

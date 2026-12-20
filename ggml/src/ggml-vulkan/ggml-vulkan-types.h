@@ -667,6 +667,8 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> hc_pre_rms_norm_mul_pattern  { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> hc_post_pre_rms_norm_mul_pattern { GGML_OP_DSV4_HC_POST, GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
@@ -1119,6 +1121,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    // 3 streams (NemoChonk)
+    vk_pipeline pipeline_dsv4_hc_pre3_f32;
+    vk_pipeline pipeline_dsv4_hc_post3_f32;
+    // hc_pre -> rms_norm -> mul fused, [0]: 3 streams, [1]: 4 streams
+    vk_pipeline pipeline_hc_pre_rms_norm_f32[2];
+    // hc_post -> hc_pre -> rms_norm -> mul fused, [0]: 3 streams, [1]: 4 streams
+    vk_pipeline pipeline_hc_post_pre_rms_norm_f32[2];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1186,6 +1195,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_count_experts_bf16;
 
+    // the internal ops of the MoE cache within the graph (see ggml-cuda/internal-ops.cu)
+    vk_pipeline pipeline_moe_cache_assign;
+    vk_pipeline pipeline_moe_cache_book;
+    vk_pipeline pipeline_moe_host_add;
+
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
 
@@ -1240,7 +1254,15 @@ inline void vk_command_pool::destroy(vk::Device& device) {
     cmd_buffers.clear();
 }
 
+// a unique id for each buffer: a VkBuffer handle, a ggml buffer pointer and the fake tensor addresses can all repeat
+// after a buffer is freed and another one is created
+inline uint64_t ggml_vk_next_buffer_uid() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct vk_buffer_struct {
+    uint64_t uid = ggml_vk_next_buffer_uid();
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
     vk::MemoryPropertyFlags memory_property_flags;
@@ -1353,6 +1375,8 @@ struct vk_context_struct {
     std::vector<std::string> debug_labels;
 
     vk_command_pool * p {};
+
+    int32_t prof_q = -1; // GGML_VK_MOE_PROF: the timestamp query at the start of the open command buffer
 };
 
 typedef std::shared_ptr<vk_context_struct> vk_context;
@@ -1469,6 +1493,11 @@ struct vk_graph_node_properties {
     ggml_op src_ops[GGML_MAX_SRC];
     // fusion checks use counts, and a scheduler split takes them from the whole graph
     int32_t use_count;
+    // the Vulkan buffers that the descriptors of the capture bind (see ggml_vk_buffer_uid): a buffer that the scheduler
+    // reallocated can come back with the same ggml buffer pointer and tensor addresses, while the old VkBuffer is still
+    // alive (other references), so neither the node nor the destroy count shows the change
+    uint64_t buffer_uid;
+    uint64_t src_buffer_uids[GGML_MAX_SRC];
 };
 
 // everything one capture owns; the descriptor sets and command buffers are freed with their pools
@@ -1516,6 +1545,120 @@ struct vk_cached_graph {
 
     // buffer_destroy_count when the capture started; any destroy since then may have freed a buffer the capture uses
     uint64_t destroy_count_at_capture = 0;
+
+    // a graph with the MoE cache host ops: the captured submissions and host steps in order (see ggml_vk_moe_replay)
+    std::shared_ptr<struct vk_moe_program> moe_prog;
+};
+
+// The MoE cache ops that need the host within a graph (ggml_internal_cache_fill, ggml_internal_host_call).
+// Vulkan has no host callbacks within a command buffer: such an op copies what the host needs to pinned memory and
+// makes its submission signal a timeline semaphore. Before a node that needs the result of the host is recorded, the
+// graph submits what it recorded, the host waits for the semaphore, does its part and records the rest.
+struct vk_moe_fill_pending {
+    const ggml_tensor * node;      // the fill node (its data is the list, in place)
+    const uint8_t * host;          // host address of row 0, any memory that the CPU reads (mmap is fine)
+    size_t   row_size;
+    vk_buffer dst_buf;             // the rows tensor (src[1])
+    size_t   dst_off;
+    size_t   dst_size;
+    int32_t  n;                    // entries of the list
+    vk_buffer list_buf;            // the list on the device, the fills of one lookup share it
+    size_t   list_off;
+    size_t   rb_off;               // the copy of the list (2*n int32) in vk_moe_state::readback
+    uint64_t value;                // the copy is done when the semaphore has this value
+};
+
+struct vk_moe_call_pending {
+    const ggml_tensor * node;      // the host_call node, its result I32 [1] is the ticket
+    void (*fn)(void *);
+    void *   user;
+    uint8_t * host;                // in a pinned host buffer of the device
+    int64_t  n_cond;
+    vk_buffer dst_buf;             // the ticket
+    size_t   dst_off;
+    uint64_t value;                // the arguments are on the host when the semaphore has this value
+};
+
+struct vk_moe_state {
+    vk::Semaphore sem;             // timeline
+    uint64_t value = 0;            // the last value given to a submission
+    vk_buffer readback;            // pinned: the lists of the fills
+    size_t    readback_used = 0;
+    vk_buffer staging;             // pinned: the rows that the fills copy
+    uint64_t  staging_value = 0;   // the copies from staging are done when the semaphore has this value
+    std::vector<vk_moe_fill_pending> fills;
+    std::vector<vk_moe_call_pending> calls;
+    std::vector<std::pair<const ggml_tensor *, int32_t>> served; // host calls of this graph that returned, with their count
+    bool eager = false;            // the open batch signals the semaphore: submit it before the next other node
+    vk_moe_program * capture = nullptr; // the program being captured, nullptr if none
+    bool replaying = false;        // the host steps of a replay: record nothing
+    int  replay_mode = -1;         // GGML_VK_MOE_REPLAY: -1 not read yet, 0 off, 1 on
+    int64_t graph_n = 0;           // graphs with these ops computed so far
+    int64_t spin_us = 2000;
+    int32_t ramp0 = -1;            // GGML_VK_MOE_RAMP: after a serve, submit after this many nodes, then twice as many, ... (0 off)
+    int32_t ramp  = 0;
+
+    // GGML_VK_MOE_ASYNC=1: the host calls run on a worker thread while the graph thread records the nodes after them;
+    // the first submit after a call waits for it (the nodes that read its result are in that submit or later ones)
+    struct async_t {
+        std::thread             th;
+        std::mutex              m;
+        std::condition_variable cv;
+        std::atomic<int>        state{0}; // 0 idle, 1 queued, 2 done
+        bool                    stop = false;
+        std::vector<vk_moe_call_pending> job;
+        std::vector<int32_t>    counts;
+        double                  t_fn = 0, n_fn = 0, t_wait = 0;
+    };
+    int32_t async_on = -1;
+    std::unique_ptr<async_t> async;
+    bool    inflight = false;          // a call runs on the worker
+
+    // GGML_VK_MOE_PROF=N: timing of the graphs with these ops, printed every N graphs
+    struct prof_t {
+        int     every = -1;        // -1 not read yet, 0 off
+        int64_t n = 0;
+        double  t_wall = 0, t_period = 0, t_sync = 0, t_wait[3] = {}, t_fn = 0, t_fill = 0, t_submit = 0, t_flush = 0, t_before = 0;
+        double  fill_bytes = 0, n_submit = 0, n_wait = 0, n_fn = 0, n_flush = 0;
+        double  gpu_busy = 0, gpu_idle = 0, gpu_idle_host = 0, gpu_span = 0, n_batch = 0;
+        int     phase = 0;         // what a wait is for: 0 other, 1 fill, 2 serve
+        double  t_last_start = 0;
+        vk::QueryPool qp;
+        uint32_t n_q = 0;          // queries written in the current graph
+        uint32_t cap = 4096;
+        bool    pending = false;   // the queries of the last graph are not read yet
+        bool    after_host = false;
+        std::vector<uint8_t> q_after_host; // by query index of the start of a batch
+        std::vector<char>    q_reason;     // why the batch was submitted: N normal, E eager, F before a fill, S before a serve, X end
+        char    flush_reason = 'N';
+        double  idle_by[5] = {}, busy_by[5] = {}, cnt_by[5] = {};
+        double  t_async_fn = 0, t_async_wait = 0; // GGML_VK_MOE_ASYNC: on the worker, the calls and the waits for their arguments
+    } prof;
+};
+
+// Replay of a graph with the MoE cache host ops (GGML_VK_MOE_REPLAY, on by default). The first computation of such a
+// graph is recorded normally, the second one is captured: its command buffers in submission order, which submissions
+// signal the MoE semaphore, and the host steps (fills, serves) between them. Later computations of the same graph
+// submit the captured command buffers and run the host steps, without recording anything. The host data of a step
+// never changes the commands: the ticket is copied from the host memory on the device (not written with
+// updateBuffer), and host_add always dispatches (the shader skips a 0 ticket).
+struct vk_moe_step {
+    enum kind_t { SUBMIT, FILL, SERVE } kind = SUBMIT;
+    vk::CommandBuffer cb;           // SUBMIT
+    uint64_t signal = 0;            // SUBMIT: the value of the MoE semaphore it signaled in the capture, 0 none
+    bool     wait_transfer = false; // SUBMIT: it waited on the transfer semaphore
+    bool     almost_ready = false;  // SUBMIT: it signaled the almost-ready fence
+    std::vector<vk_moe_fill_pending> fills; // FILL, with the values of the capture
+    std::vector<vk_moe_call_pending> calls; // SERVE, with the values of the capture
+};
+
+struct vk_moe_program {
+    std::vector<vk_moe_step> steps;
+    uint64_t value_base = 0;        // the MoE semaphore value when the capture started
+    uint64_t value_end  = 0;        // and when it ended
+    bool     ok = true;             // false: the capture saw something a replay cannot repeat
+    uint32_t prof_n_q = 0;          // GGML_VK_MOE_PROF timestamps in the command buffers
+    std::vector<uint8_t> prof_q_after_host;
 };
 
 struct ggml_backend_vk_context {
@@ -1605,6 +1748,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_pre_rms_norm {};
+    bool fused_hc_post_pre_rms_norm {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
@@ -1617,6 +1762,8 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+
+    vk_moe_state moe;
 };
 
 struct ggml_backend_vk_buffer_context {

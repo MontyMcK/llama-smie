@@ -277,6 +277,52 @@ struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_iter;
 };
 
+// hc_post -> hc_pre -> rms_norm -> mul, fused
+struct vk_op_hc_post_pre_rms_norm_push_constants {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+
+    uint32_t nbx0; uint32_t nbx1;
+    uint32_t nbr0; uint32_t nbr1; uint32_t nbr2;
+    uint32_t nbp0; uint32_t nbp1;
+    uint32_t nbc0; uint32_t nbc1; uint32_t nbc2;
+    uint32_t nbs0; uint32_t nbs1; uint32_t nbs2;
+    uint32_t nbw0; uint32_t nbw1;
+    uint32_t nbm0; uint32_t nbm1;
+    uint32_t nbd0; uint32_t nbd1;
+
+    uint32_t x_offset;
+    uint32_t r_offset;
+    uint32_t p_offset;
+    uint32_t c_offset;
+    uint32_t s_offset;
+    uint32_t w_offset;
+    uint32_t m_offset;
+    uint32_t d_offset;
+
+    float scale;
+    float eps;
+};
+
+// hc_pre -> rms_norm -> mul, fused
+struct vk_op_hc_pre_rms_norm_push_constants {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+
+    uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
+    uint32_t nbw0; uint32_t nbw1;
+    uint32_t nbm0; uint32_t nbm1;
+    uint32_t nbd0; uint32_t nbd1;
+
+    uint32_t x_offset;
+    uint32_t w_offset;
+    uint32_t m_offset;
+    uint32_t d_offset;
+
+    float scale;
+    float eps;
+};
+
 struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;
@@ -361,6 +407,26 @@ struct vk_op_top_k_rows_push_constants {
     uint32_t e_offset;
     uint32_t d_offset;
 };
+
+// the internal ops ggml_internal_cache_assign and ggml_internal_cache_book (moe_cache.glsl)
+struct vk_op_moe_cache_push_constants {
+    uint32_t off_ids, off_dst, off_carry, off_map, off_lru, off_crf, off_last_use, off_clock, off_decay; // elements
+    int32_t  il, n_ids, n_tokens; uint32_t share_q; int32_t n_zero;
+    int32_t  n_expert, n_layer, n_slots, n_class, n_decay, n_log, has_carry;
+};
+
+// the internal op ggml_internal_host_add (moe_host_add.comp)
+struct vk_op_moe_host_add_push_constants {
+    uint32_t off_dst;    // offsets from the descriptors, in elements
+    uint32_t off_host;
+    uint32_t off_rows;
+    uint32_t off_ticket;
+    uint32_t ne0;
+    uint32_t nrows;
+    uint32_t has_rows;
+    uint32_t vec4s;      // 4 elements per invocation
+};
+
 
 struct vk_op_count_experts_push_constants {
     uint32_t ne00;
@@ -1184,6 +1250,15 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 
     GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_hc_pre_rms_norm_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.x_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.w_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.m_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+
     GGML_UNUSED(src3);
 }
 

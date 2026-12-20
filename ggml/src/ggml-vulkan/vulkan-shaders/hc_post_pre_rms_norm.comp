@@ -1,0 +1,124 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// hc_post -> hc_pre -> rms_norm -> mul, fused (a hyper-connection write followed by the next read, as NemoChonk builds it):
+//
+//   s[i0, d, it] = x[i0, it]*post[d] + sum_s residual[i0, s, it]*comb[d, s]      (written: the new streams)
+//   r[i0, it]    = sum_d s[i0, d, it]*weights[d]
+//   dst[i0, it]  = r[i0, it] / sqrt(mean_i0(r[i0, it]^2) + eps) * m[i0]
+//
+// One workgroup per token. post, comb and weights are the same for all tokens or per token (zero token strides).
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
+// the number of streams, at most 4
+layout(constant_id = 1) const uint hc = 3;
+
+#define MAX_PER 16
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+
+    uint nbx0; uint nbx1;              // x (the update)
+    uint nbr0; uint nbr1; uint nbr2;   // residual (the old streams)
+    uint nbp0; uint nbp1;              // post
+    uint nbc0; uint nbc1; uint nbc2;   // comb
+    uint nbs0; uint nbs1; uint nbs2;   // s (the new streams)
+    uint nbw0; uint nbw1;              // read weights
+    uint nbm0; uint nbm1;              // norm weight
+    uint nbd0; uint nbd1;              // dst
+
+    uint x_offset;
+    uint r_offset;
+    uint p_offset;
+    uint c_offset;
+    uint s_offset;
+    uint w_offset;
+    uint m_offset;
+    uint d_offset;
+
+    float scale;
+    float eps;
+};
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer R { float data_r[]; };
+layout(binding = 2, std430) readonly buffer P { float data_p[]; };
+layout(binding = 3, std430) readonly buffer C { float data_c[]; };
+layout(binding = 4, std430) writeonly buffer S { float data_s[]; };
+layout(binding = 5, std430) readonly buffer W { float data_w[]; };
+layout(binding = 6, std430) readonly buffer M { float data_m[]; };
+layout(binding = 7, std430) writeonly buffer D { float data_d[]; };
+
+shared float post_s[4];
+shared float comb_s[16];
+shared float w_s[4];
+shared float red[BLOCK_SIZE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.x;
+
+    if (tid < hc) {
+        post_s[tid] = data_p[p_offset + tid * nbp0 + it * nbp1];
+        w_s[tid]    = data_w[w_offset + tid * nbw0 + it * nbw1];
+    }
+    if (tid < hc * hc) {
+        const uint idst = tid % hc;
+        const uint isrc = tid / hc;
+        comb_s[tid] = data_c[c_offset + idst * nbc0 + isrc * nbc1 + it * nbc2];
+    }
+    barrier();
+
+    float v[MAX_PER];
+    float sumsq = 0.0f;
+    [[unroll]] for (uint j = 0; j < MAX_PER; ++j) {
+        const uint i0 = tid + j * BLOCK_SIZE;
+        v[j] = 0.0f;
+        if (i0 < n_embd) {
+            const float xv = data_x[x_offset + i0 * nbx0 + it * nbx1];
+            const uint rb = r_offset + i0 * nbr0 + it * nbr2;
+            float r[4];
+            [[unroll]] for (uint isrc = 0; isrc < hc; ++isrc) {
+                r[isrc] = data_r[rb + isrc * nbr1];
+            }
+            float acc = 0.0f;
+            [[unroll]] for (uint idst = 0; idst < hc; ++idst) {
+                // the same order of operations as dsv4_hc_post
+                float result = xv * post_s[idst];
+                [[unroll]] for (uint isrc = 0; isrc < hc; ++isrc) {
+                    result = fma(r[isrc], comb_s[idst + hc * isrc], result);
+                }
+                data_s[s_offset + i0 * nbs0 + idst * nbs1 + it * nbs2] = result;
+                // and as dsv4_hc_pre
+                acc = fma(result, w_s[idst], acc);
+            }
+            acc *= scale;
+            v[j] = acc;
+            sumsq += acc * acc;
+        }
+    }
+
+    red[tid] = sumsq;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+
+    const float mean = red[0] / float(n_embd);
+    const float rscale = inversesqrt(mean + eps);
+
+    [[unroll]] for (uint j = 0; j < MAX_PER; ++j) {
+        const uint i0 = tid + j * BLOCK_SIZE;
+        if (i0 < n_embd) {
+            data_d[d_offset + i0 * nbd0 + it * nbd1] = (v[j] * rscale) * data_m[m_offset + i0 * nbm0 + it * nbm1];
+        }
+    }
+}

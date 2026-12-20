@@ -3491,6 +3491,10 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (moe_cache) {
+        moe_cache->set_host_threadpool(tp);
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3547,6 +3551,44 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                if (!(id >= 0 && id < n_expert)) {
+                    // diagnostics for the abort below
+                    int64_t n_bad = 0;
+                    for (int64_t k = 0; k < (int64_t) st.ids_data.size(); k++) {
+                        n_bad += st.ids_data[k] < 0 || st.ids_data[k] >= n_expert;
+                    }
+                    const ggml_tensor * idb = ids->view_src ? ids->view_src : ids;
+                    LLAMA_LOG_ERROR("%s: bad expert id %d at [%lld, %lld] of %s (%s, ne %lld x %lld, nb %zu %zu), %lld of %zu bad, view of %s op %s, "
+                                    "buffer %s, flags 0x%x; node %s (%s), experts %s -> %s, split graph %d nodes\n", __func__, id,
+                        (long long) i0, (long long) i1, ids->name, ggml_op_desc(ids), (long long) ids->ne[0], (long long) ids->ne[1], ids->nb[0], ids->nb[1],
+                        (long long) n_bad, st.ids_data.size(), idb->name, ggml_op_desc(idb),
+                        ids->buffer ? ggml_backend_buffer_name(ids->buffer) : "none", (unsigned) ids->flags,
+                        node->name, ggml_op_desc(node), src->name, dst->name, ggml_graph_n_nodes(graph));
+                    for (int j = 0; j < GGML_MAX_SRC; j++) {
+                        const ggml_tensor * s2 = ids->src[j];
+                        if (s2) {
+                            LLAMA_LOG_ERROR("%s:   ids src[%d] %s (%s) buffer %s\n", __func__, j, s2->name, ggml_op_desc(s2), s2->buffer ? ggml_backend_buffer_name(s2->buffer) : "none");
+                        }
+                    }
+                    std::string vals;
+                    for (int64_t k = 0; k < std::min<int64_t>(64, st.ids_data.size()); k++) {
+                        vals += std::to_string(st.ids_data[k]) + " ";
+                    }
+                    LLAMA_LOG_ERROR("%s:   first ids: %s\n", __func__, vals.c_str());
+                    // the same tensor again, synchronously: tells a bad read from bad ids on the device
+                    ggml_backend_synchronize(backend);
+                    std::vector<int32_t> again(st.ids_data.size());
+                    ggml_backend_tensor_get(ids, again.data(), 0, ggml_nbytes(ids));
+                    int64_t n_bad2 = 0;
+                    for (int64_t r = 0; r < ids->ne[1]; r++) {
+                        for (int64_t c = 0; c < ids->ne[0]; c++) {
+                            const int32_t x = again[r*ids->nb[1]/sizeof(int32_t) + c*ids->nb[0]/sizeof(int32_t)];
+                            n_bad2 += x < 0 || x >= n_expert;
+                        }
+                    }
+                    LLAMA_LOG_ERROR("%s:   synchronous re-read: %lld bad of %lld ids (first %d %d %d)\n", __func__, (long long) n_bad2,
+                        (long long) (ids->ne[0]*ids->ne[1]), again[0], again[1], again[2]);
+                }
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
             }

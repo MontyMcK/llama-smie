@@ -120,6 +120,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters * col_stride + K_PER_ITER * tid < p.ncols) {
         num_iters++;
     }
+#ifdef MUL_MAT_ID
+    // a slot with the id -1 is zero: read no weights for it (the whole workgroup has the same slot)
+    if (expert_skip) {
+        num_iters = 0;
+    }
+#endif
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;

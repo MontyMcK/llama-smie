@@ -1,3 +1,5 @@
+> **This is llama-SMIE (S.M.I.E, Space Monkeys Inference Engine):** a llama.cpp fork tuned for an RX 9070 XT + Ryzen 9 9900X. Mistral 5 Nano 95B-A7B runs at ~57 tok/s on a 16 GB card. Start with [docs/smie/SMIE.md](docs/smie/SMIE.md). The upstream README follows.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

@@ -1133,6 +1133,10 @@ struct llama_moe_cache::impl {
             ggml_cgraph * graph = nullptr;
             int64_t n_ids    = 0;
             int64_t n_result = 0;
+            size_t  expert_bytes = 0; // of one expert in all the tensors of the layer
+            // the chain is mul_mat_id(up) -> relu -> sqr -> mul_mat_id(down) of MXFP4 experts: computed by ggml_cpu_moe_mxfp4_relu2
+            const ggml_tensor * f_x = nullptr, * f_ids = nullptr, * f_up = nullptr, * f_dn = nullptr, * f_out = nullptr;
+            float f_clamp_in = 0.0f, f_clamp_out = 0.0f; // the relu clamp (scale, tanh, scale) if any
         };
 
         bool    ok = false;
@@ -1155,12 +1159,26 @@ struct llama_moe_cache::impl {
         decltype(ggml_threadpool_free)            * threadpool_free = nullptr;
         decltype(ggml_backend_cpu_set_threadpool) * set_threadpool  = nullptr;
         ggml_backend_set_n_threads_t                set_n_threads   = nullptr;
+        // see mxfp4-mmid.h of ggml-cpu; LLAMA_MOE_CACHE_FUSED=0 computes the graph instead
+        bool (*moe_fused)(int, const float *, size_t, const int32_t *, size_t, int, int, const void *, size_t, size_t, int64_t, int64_t,
+                const void *, size_t, size_t, float *, size_t, size_t, float, float) = nullptr;
+        bool fused_logged = false, fused_miss_logged = false;
 
         std::vector<std::unique_ptr<part>>   parts;   // [n_layer*max_in_graph]
         std::vector<ggml_backend_buffer_ptr> scratch; // [max_in_graph] memory of the nodes of the parts, one part is computed at a time
 
         std::atomic<size_t> n_cpu{0}; // misses computed since the last download
         std::atomic<bool>   failed{false};
+
+        // LLAMA_MOE_CACHE_SHARED_TP=1: serve() runs on the threadpool of the context, which polls on its pinned CPUs anyway
+        // LLAMA_MOE_CACHE_CPUMASK=0x..: else the CPUs of the own threadpool (strict), LLAMA_MOE_CACHE_POLL its polling
+        std::atomic<ggml_threadpool_t> shared_tp{nullptr};
+        ggml_threadpool_t cur_tp = nullptr;
+        int   use_shared = -1;
+        // GGML_VK_MOE_PROF=N: timing of serve(), printed every 28*N calls
+        int     prof_every = -1;
+        int64_t prof_n = 0, prof_n_calls = 0;
+        double  prof_t = 0, prof_bytes = 0, prof_experts = 0, prof_tokens = 0;
     } hp;
 
     std::unique_ptr<moe_cache_reader> reader;
@@ -1787,6 +1805,12 @@ struct llama_moe_cache::impl {
         hp.threadpool_free = (decltype(ggml_threadpool_free) *)            ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free");
         hp.set_threadpool  = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_threadpool");
         hp.set_n_threads   = (ggml_backend_set_n_threads_t)                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_set_n_threads");
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_FUSED");
+            if (env == nullptr || atoi(env) != 0) {
+                hp.moe_fused = (decltype(hp.moe_fused)) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_cpu_moe_mxfp4_relu2");
+            }
+        }
         if (hp.threadpool_new == nullptr || hp.threadpool_free == nullptr || hp.set_threadpool == nullptr || hp.set_n_threads == nullptr) {
             return false;
         }
@@ -1956,6 +1980,63 @@ struct llama_moe_cache::impl {
             }
         }
 
+        for (const ggml_tensor * w : layers[il].experts) {
+            res->expert_bytes += w->nb[2];
+        }
+
+        if (hp.moe_fused != nullptr) {
+            std::vector<const ggml_tensor *> ops;
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                const ggml_tensor * t = ggml_graph_node(graph, i);
+                if (t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
+                    ops.push_back(t);
+                }
+            }
+            // up, [scale, tanh, scale,] relu, sqr, down
+            float cin = 0.0f, cout = 0.0f;
+            bool clamp_ok = true;
+            const ggml_tensor * pre_relu = ops.empty() ? nullptr : ops[0];
+            if (ops.size() == 7) {
+                const ggml_tensor * s1 = ops[1], * th = ops[2], * s2 = ops[3];
+                float b1 = 1.0f, b2 = 1.0f;
+                clamp_ok = s1->op == GGML_OP_SCALE && th->op == GGML_OP_UNARY && ggml_get_unary_op(th) == GGML_UNARY_OP_TANH && s2->op == GGML_OP_SCALE &&
+                    s1->src[0] == ops[0] && th->src[0] == s1 && s2->src[0] == th &&
+                    s1->type == GGML_TYPE_F32 && th->type == GGML_TYPE_F32 && s2->type == GGML_TYPE_F32;
+                if (clamp_ok) {
+                    memcpy(&cin, (const float *) s1->op_params + 0, sizeof(float)); memcpy(&b1, (const float *) s1->op_params + 1, sizeof(float));
+                    memcpy(&cout, (const float *) s2->op_params + 0, sizeof(float)); memcpy(&b2, (const float *) s2->op_params + 1, sizeof(float));
+                    clamp_ok = b1 == 0.0f && b2 == 0.0f && cin != 0.0f;
+                }
+                if (clamp_ok) {
+                    pre_relu = s2;
+                    ops.erase(ops.begin() + 1, ops.begin() + 4);
+                }
+            }
+            if (clamp_ok && ops.size() == 4 && ops[0]->op == GGML_OP_MUL_MAT_ID && ops[1]->op == GGML_OP_UNARY && ggml_get_unary_op(ops[1]) == GGML_UNARY_OP_RELU &&
+                    ops[2]->op == GGML_OP_SQR && ops[3]->op == GGML_OP_MUL_MAT_ID && ops[3] == out &&
+                    ops[1]->src[0] == pre_relu && ops[2]->src[0] == ops[1] && ops[3]->src[1] == ops[2] && ops[0]->src[2] == ops[3]->src[2]) {
+                const ggml_tensor * up = ops[0]->src[0], * dn = ops[3]->src[0], * x = ops[0]->src[1], * ids = ops[0]->src[2];
+                const bool ok = up->type == GGML_TYPE_MXFP4 && dn->type == GGML_TYPE_MXFP4 && ops[0]->src[3] == nullptr && ops[3]->src[3] == nullptr &&
+                    up->ne[1] == dn->ne[0] && dn->ne[1] == up->ne[0] && up->ne[2] == dn->ne[2] &&
+                    x->type == GGML_TYPE_F32 && x->ne[0] == up->ne[0] && x->ne[1] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
+                    ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == x->ne[2] &&
+                    ops[0]->type == GGML_TYPE_F32 && ops[1]->type == GGML_TYPE_F32 && ops[2]->type == GGML_TYPE_F32 &&
+                    out->ne[0] == up->ne[0] && out->ne[1] == ids->ne[0] && out->ne[2] == x->ne[2] && out->nb[0] == sizeof(float);
+                if (ok) {
+                    res->f_x = x; res->f_ids = ids; res->f_up = up; res->f_dn = dn; res->f_out = out;
+                    res->f_clamp_in = cin; res->f_clamp_out = cout;
+                }
+            }
+            if (res->f_up == nullptr && !hp.fused_miss_logged) {
+                hp.fused_miss_logged = true;
+                std::string desc;
+                for (const ggml_tensor * t : ops) {
+                    desc += std::string(" ") + (t->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(t)) : ggml_op_name(t->op)) +
+                        "(" + ggml_type_name(t->type) + (t->src[0] ? std::string(",") + ggml_type_name(t->src[0]->type) : "") + ")";
+                }
+                LLAMA_LOG_INFO("%s: the CPU share of layer %d is not the fused chain:%s\n", __func__, il, desc.c_str());
+            }
+        }
         res->cache    = this;
         res->ctx      = std::move(ctx_ptr);
         res->n_ids    = ggml_nelements(selected);
@@ -1986,22 +2067,82 @@ struct llama_moe_cache::impl {
         hp.n_cpu.fetch_add(n_miss);
 
         const int32_t n_threads = hp.n_threads_next.load();
-        if (n_threads != hp.n_threads) {
+        if (hp.use_shared < 0) {
+            const char * env = getenv("LLAMA_MOE_CACHE_SHARED_TP");
+            hp.use_shared = env != nullptr && atoi(env) != 0;
+        }
+        ggml_threadpool_t shared = hp.use_shared ? hp.shared_tp.load() : nullptr;
+        if (shared != nullptr) {
+            if (hp.cur_tp != shared) {
+                hp.set_threadpool(hp.backend.get(), shared);
+                hp.cur_tp = shared;
+            }
+            hp.set_n_threads(hp.backend.get(), n_threads);
+            hp.n_threads = n_threads;
+        } else {
             if (n_threads > hp.n_threads_tp) {
                 ggml_threadpool_t old = hp.threadpool;
                 ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+                if (const char * mask = getenv("LLAMA_MOE_CACHE_CPUMASK")) {
+                    const unsigned long long m = strtoull(mask, nullptr, 16);
+                    for (int i = 0; i < GGML_MAX_N_THREADS && i < 64; ++i) {
+                        tpp.cpumask[i] = (m >> i) & 1;
+                    }
+                    tpp.strict_cpu = true;
+                }
+                if (const char * poll = getenv("LLAMA_MOE_CACHE_POLL")) {
+                    tpp.poll = (uint32_t) atoi(poll);
+                }
                 hp.threadpool   = hp.threadpool_new(&tpp);
                 hp.n_threads_tp = n_threads;
-                hp.set_threadpool(hp.backend.get(), hp.threadpool);
+                hp.cur_tp       = nullptr;
                 if (old != nullptr) {
                     hp.threadpool_free(old);
                 }
             }
-            hp.set_n_threads(hp.backend.get(), n_threads);
-            hp.n_threads = n_threads;
+            if (hp.cur_tp != hp.threadpool) {
+                hp.set_threadpool(hp.backend.get(), hp.threadpool);
+                hp.cur_tp = hp.threadpool;
+            }
+            if (n_threads != hp.n_threads) {
+                hp.set_n_threads(hp.backend.get(), n_threads);
+                hp.n_threads = n_threads;
+            }
         }
 
-        if (ggml_backend_graph_compute(hp.backend.get(), p.graph) != GGML_STATUS_SUCCESS) {
+        if (hp.prof_every < 0) {
+            const char * env = getenv("GGML_VK_MOE_PROF");
+            hp.prof_every = env != nullptr ? std::max(0, atoi(env)) : 0;
+        }
+        const auto t_prof0 = std::chrono::steady_clock::now();
+        ggml_status st = GGML_STATUS_SUCCESS;
+        if (p.f_up != nullptr && hp.moe_fused(n_threads, (const float *) p.f_x->data, p.f_x->nb[2], (const int32_t *) p.f_ids->data, p.f_ids->nb[1],
+                    (int) p.f_ids->ne[0], (int) p.f_ids->ne[1], p.f_up->data, p.f_up->nb[1], p.f_up->nb[2], p.f_up->ne[0], p.f_up->ne[1],
+                    p.f_dn->data, p.f_dn->nb[1], p.f_dn->nb[2], (float *) p.f_out->data, p.f_out->nb[1], p.f_out->nb[2], p.f_clamp_in, p.f_clamp_out)) {
+            if (!hp.fused_logged) {
+                hp.fused_logged = true;
+                LLAMA_LOG_INFO("%s: the CPU share runs fused (MXFP4 up -> relu^2 -> down in one parallel region, relu clamp %g/%g)\n", __func__,
+                    (double) p.f_clamp_in, (double) p.f_clamp_out);
+            }
+        } else {
+            st = ggml_backend_graph_compute(hp.backend.get(), p.graph);
+        }
+        if (hp.prof_every > 0) {
+            hp.prof_t       += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_prof0).count();
+            hp.prof_bytes   += (double) n_miss*p.expert_bytes;
+            hp.prof_experts += (double) n_miss;
+            hp.prof_tokens  += (double) p.n_ids/n_expert_used;
+            hp.prof_n_calls++;
+            if (++hp.prof_n % (28*hp.prof_every) == 0) {
+                LLAMA_LOG_INFO("%s: CPU share within the graph: %.0f calls, %.3f ms/call, %.2f experts/call (%.2f MiB), %.2f tokens/call, %.1f GB/s of experts, %d threads%s\n",
+                    __func__, (double) hp.prof_n_calls, hp.prof_t/hp.prof_n_calls/1000.0, hp.prof_experts/hp.prof_n_calls,
+                    hp.prof_bytes/hp.prof_n_calls/1024.0/1024.0, hp.prof_tokens/hp.prof_n_calls,
+                    hp.prof_t > 0 ? hp.prof_bytes/hp.prof_t/1000.0 : 0.0, n_threads, shared ? ", shared threadpool" : "");
+                hp.prof_n_calls = 0; hp.prof_t = 0; hp.prof_bytes = 0; hp.prof_experts = 0; hp.prof_tokens = 0;
+            }
+        }
+
+        if (st != GGML_STATUS_SUCCESS) {
             // the device adds the result in any case
             if (!hp.failed.exchange(true)) {
                 LLAMA_LOG_ERROR("%s: failed to compute the CPU share of the MoE cache, the results are invalid\n", __func__);
@@ -2121,10 +2262,14 @@ struct llama_moe_cache::impl {
         if (g.dev.carry != nullptr && !ggml_backend_supports_op(backend, build_assign(ctx.get(), g, g.layers.front(), ids, true))) {
             return false;
         }
+        // a backend whose fill reads the host experts on the host (Vulkan) takes them from any host buffer, also mmap'd
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const bool fill_pageable = reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_internal_cache_fill_pageable") != nullptr;
+
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
                 // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
-                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
+                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w) && !(fill_pageable && ggml_backend_buffer_is_host(w->buffer))) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }
@@ -3151,6 +3296,10 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
     return true;
+}
+
+void llama_moe_cache::set_host_threadpool(ggml_threadpool_t tp) {
+    pimpl->hp.shared_tp.store(tp);
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {

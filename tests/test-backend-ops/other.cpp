@@ -1861,6 +1861,63 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// NemoChonk hyper-connections: 3 streams, weights shared by all tokens, comb a transposed [3, 3] weight
+struct test_hc3_shared : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_OTHER; }
+
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    post_op;
+    const bool    norm; // hc_pre -> rms_norm -> mul, as NemoChonk reads the streams
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return post_op ? "DSV4_HC_POST" : "DSV4_HC_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, post_op, norm);
+    }
+
+    bool run_whole_graph() override { return norm; }
+
+    test_hc3_shared(int64_t n_embd = 3072, int64_t n_tokens = 1, bool post_op = false, bool norm = false)
+        : n_embd(n_embd), n_tokens(n_tokens), post_op(post_op), norm(norm) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 3, n_tokens);
+        ggml_set_name(streams, "streams");
+        ggml_tensor * weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_set_name(weights, "weights");
+        ggml_tensor * out;
+        if (!post_op) {
+            out = ggml_dsv4_hc_pre(ctx, streams, ggml_reshape_2d(ctx, weights, 3, 1));
+            if (norm) {
+                ggml_tensor * nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+                ggml_set_name(nw, "norm_w");
+                out = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-5f), nw);
+            }
+        } else {
+            ggml_tensor * update = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(update, "update");
+            ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+            ggml_set_name(mix, "mix");
+            out = ggml_dsv4_hc_post(ctx, update, streams, ggml_reshape_2d(ctx, weights, 3, 1), ggml_transpose(ctx, mix));
+            if (norm) {
+                // the next read of the new streams, and a second use of them
+                ggml_tensor * rw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+                ggml_set_name(rw, "read_w");
+                ggml_tensor * nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+                ggml_set_name(nw, "norm_w");
+                ggml_tensor * r = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_dsv4_hc_pre(ctx, out, ggml_reshape_2d(ctx, rw, 3, 1)), 1e-5f), nw);
+                out = ggml_add(ctx, r, ggml_view_2d(ctx, out, n_embd, n_tokens, out->nb[2], 2*out->nb[1]));
+            }
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -4005,6 +4062,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
+    for (int64_t t : {1, 3, 8}) {
+        test_cases.emplace_back(new test_hc3_shared(3072, t, false));
+        test_cases.emplace_back(new test_hc3_shared(3072, t, true));
+        test_cases.emplace_back(new test_hc3_shared(31, t, true));
+        test_cases.emplace_back(new test_hc3_shared(3072, t, false, true));
+        test_cases.emplace_back(new test_hc3_shared(31, t, false, true));
+        test_cases.emplace_back(new test_hc3_shared(3072, t, true, true));
+        test_cases.emplace_back(new test_hc3_shared(31, t, true, true));
+    }
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21));

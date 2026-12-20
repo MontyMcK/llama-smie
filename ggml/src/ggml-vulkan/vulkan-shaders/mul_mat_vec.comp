@@ -164,6 +164,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER*tid < p.ncols) {
         num_iters++;
     }
+#ifdef MUL_MAT_ID
+    // a slot with the id -1 is zero: read no weights for it (the whole workgroup has the same slot)
+    if (expert_skip) {
+        num_iters = 0;
+    }
+#endif
     uint i = 0;
     int unroll_count;
     uint unrolled_iters;
