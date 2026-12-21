@@ -19,6 +19,8 @@ Mistral 5 Nano, 3 x 600-token generations after a 300-token warm-up, same window
 
 Speculation is now slower than plain decoding (ngram 53, MTP n-max 1 54, ngram+MTP 50), so it's off.
 
+Update (21 Dec, evening): **63.4-63.7 tok/s** live on the same machine, see [smie65](#smie65-21-dec-2026-evening).
+
 Quality against stock (llama-perplexity --kl-divergence, 24 x 512 tokens): mean KLD 0.0025, top token the same 97.9% of
 the time, PPL +0.12% +-0.13%. That is the same drift as changing only stock's `--moe-cache-mib` (KLD 0.0023), i.e.
 float reordering at the model's router near-ties, not a quality loss.
@@ -39,7 +41,7 @@ float reordering at the model's router near-ties, not a quality loss.
    clamp/sqr/down chain fused into one OpenMP region (`ggml/src/ggml-cpu/mxfp4-mmid.cpp`). Bit-exact.
 6. **expert_skip early-out:** a skipped MUL_MAT_ID slot no longer reads expert 0.
 
-The whole change set is the one commit on top of tag b13526 in this repo.
+The change set is the commits on top of tag b13526 in this repo (the first snapshot, then smie65).
 
 ## Build
 
@@ -52,12 +54,13 @@ cmake --build build-vk -j --target llama-server llama-perplexity
 
 ```sh
 llama-server --model Mistral-5-Nano-95B-A7B-MXFP4-Q8_0.gguf --alias mistral-5-nano \
-  --device Vulkan0 -ngl 99 -ot exps=CPU --moe-cache-mib 4600 --moe-cache-cpu-share 0.95 \
+  --device Vulkan0 -ngl 99 -ot exps=CPU --moe-cache-mib 6800 --moe-cache-cpu-share 0.95 \
   -t 8 -C 0x3CF --cpu-strict 1 --poll 100 --ctx-size 131072 -ctk q8_0 -ctv q8_0 \
   --parallel 1 --flash-attn on --cache-ram 2048 --jinja
 ```
 
-`-C 0x3CF` = 4 + 4 threads over both CCDs of the 9900X.
+`-C 0x3CF` = 4 + 4 threads over both CCDs of the 9900X. `--moe-cache-mib 6800` peaks at about 15.3 GB of VRAM with a
+desktop running; 6200 (about 58.8 tok/s) leaves more room.
 
 ## Switches (environment, all default on unless noted)
 
@@ -72,6 +75,49 @@ llama-server --model Mistral-5-Nano-95B-A7B-MXFP4-Q8_0.gguf --alias mistral-5-na
 | `GGML_MXFP4_MMID=0`, `LLAMA_MOE_CACHE_FUSED=0` | CPU kernel / fused CPU chain off |
 | `GGML_VK_MOE_PROF=N` | per-token profile every N tokens |
 | `GGML_VK_GRAPH_LOOKAHEAD` | graph_optimize lookahead (default 20) |
+| `GGML_VK_MOE_SINK=0` | no sink of the copied-miss pass (smie65) |
+| `LLAMA_MOE_CACHE_MISS_LATE=0` | copied-miss pass back before the host_add (smie65) |
+| `SMIE_SPEC_PROF=N` | server: per-step draft / decode+sync / process ms of speculative decoding (off) |
+| `GGML_VK_PERF_NAMES=1`, `GGML_VK_MOE_PROG_DUMP`, `GGML_VK_MOE_FILL_DUMP`, `GGML_VK_MOE_LIFT_DUMP`, `GGML_VK_MOE_SINK_LOG` | debug dumps (off) |
+| `GGML_VK_MOE_LIFT_CHAIN`, `GGML_VK_MXFP4_MMVQ`, `GGML_VK_MXFP4_ID_RM`, `GGML_VK_Q8_TALL_RM`, `GGML_VK_MOE_HOST_SEM` | rejected experiments, off (see smie65) |
+| `GGML_VK_MOE_HOST_WAIT=1` | **wrong results, never enable** (see smie65) |
+
+## smie65 (21 Dec 2026, evening)
+
+Target 65 tok/s. Reached 60-63.7 with correct output; 65 only with a wrong build (below).
+
+| change | default | measured (same window, 3 x 600 tokens) | output |
+|---|---|---|---|
+| `--moe-cache-mib` 4600 -> 6800 (flag) | live flag | 57.2/56.4 -> 60.5/60.1 | KLD 0.00211 vs stock (4600: 0.00211) |
+| **sink**: the pass over the copied misses moves to just before the host_add, so the cached-expert pass and attention are submitted before the host waits for the fill lists | on | 60.0 -> 60.9 | bit-exact (greedy 400/400) |
+| **miss-late**: the copied-miss pass is added after the host_add (each expert row comes from exactly one of cached / host / copied, so the sum is unchanged); 115 -> 88 submits per token | on | with sink 60.2/60.0 vs 58.7 at the same cache size | bit-exact (greedy 400/400) |
+| assign shader: the selected experts' scores read once into shared memory | on | below noise | bit-exact |
+
+Live check after the switch (1000-token story prompt, the one in the demo video): 63.37 / 63.67 tok/s, was 57.9.
+Quality: greedy 400 tokens with top-5 logprobs identical to fix1 (logprob difference 0); KLD 0.002109 vs stock on the
+1-token decode path, PPL ratio 1.0015 +- 0.0013; test-backend-ops 24/24 cache ops and 20/20 MXFP4 MUL_MAT_ID cases.
+Stress: 41 turns up to 35,642 prompt tokens plus fresh prompts up to 26,829: no assert, no device lost.
+
+**The wall at 16.6 ms per token:** per MoE layer the GPU runs about 15 small dependent dispatches (90-120 us), then the
+host copies the misses (~20 us) and runs the CPU experts (~190 us) before it submits the next batch. The GPU sits idle
+40-55 us per layer waiting for that submit: 1.1-1.5 ms per token, the gap between 60 and 65.
+
+**Ruled out:**
+- Speculation. MTP acceptance is 64% at n-max 1 (Project Maya's built-in drafter: 63%), but a 2-token verify costs
+  24.6-28 ms against 17.2 ms for one token: the CPU expert work doubles, the cache assign goes 21 -> 73 us per layer,
+  and the expert mat-vecs scale with the union of experts. Replay does cover the 2-token shape. MTP n-max 1: 52.2 vs
+  53.9-54.9 without.
+- Pre-submitting the next batch and letting the GPU poll a word in host memory (`GGML_VK_MOE_HOST_WAIT=1`):
+  65.3-66.1 tok/s, but the tokens diverge from fix1 at token 13 and a cache-op test fails, because the GPU sees the
+  host's writes stale within one submission on RADV/gfx12. Correct variants were slower: acquire-atomic polling 12-13,
+  host-signalled timeline semaphore (`GGML_VK_MOE_HOST_SEM=1`) 47-51, host-set VkEvent hung the compute ring (the
+  kernel reset only that ring).
+- Keeping the top-k MoE chain whole so it fuses (`GGML_VK_MOE_LIFT_CHAIN=1`): 51 vs 57.5 (the host_call loses its
+  early slot). q8_1 activations for the expert up-projection: about -1.8. Rows per workgroup for the expert and
+  output-head mat-vecs: no gain. `--moe-cache-cpu-share 0.97`: same as 0.95.
+
+**Next lead:** shorten the dispatch chain itself (fuse the fills into the assign; fuse host_add, the weighting and the
+sum), estimated +2.5 tok/s. Prefill (209 tok/s on a 6.5K-token prompt vs 688-750 for Project Maya) is untouched.
 
 ## Known limits and next leads
 

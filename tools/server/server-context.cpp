@@ -1,6 +1,29 @@
 #include "server-context.h"
 #include <atomic>
 #include <thread>
+#include <cstdlib>
+
+// SMIE_SPEC_PROF=N (S.M.I.E, 21 Dec 2026): wall time per phase of the generation loop, printed every N target decodes
+struct smie_spec_prof {
+    int     every = -1;
+    int64_t t_draft = 0, t_decode = 0, t_process = 0, t_last = 0, t_period = 0;
+    int64_t n = 0, n_tok = 0;
+    bool on() {
+        if (every < 0) { const char * e = getenv("SMIE_SPEC_PROF"); every = e ? atoi(e) : 0; }
+        return every > 0;
+    }
+    void step(int n_tokens, int64_t now) {
+        if (t_last > 0) { t_period += now - t_last; }
+        t_last = now; n++; n_tok += n_tokens;
+        if (n >= every) {
+            fprintf(stderr, "smie_spec_prof: %lld decodes, %.2f tok/decode, ms/decode: period %.2f | draft %.2f decode+sync %.2f process %.2f other %.2f\n",
+                (long long) n, (double) n_tok / n, t_period / 1e3 / (n - 1 > 0 ? n - 1 : 1), t_draft / 1e3 / n, t_decode / 1e3 / n, t_process / 1e3 / n,
+                (t_period - t_draft - t_decode - t_process) / 1e3 / (n - 1 > 0 ? n - 1 : 1));
+            t_draft = t_decode = t_process = t_period = 0; n = 0; n_tok = 0;
+        }
+    }
+};
+static smie_spec_prof g_smie_prof;
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
@@ -4226,9 +4249,11 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t0p = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            if (g_smie_prof.on()) { g_smie_prof.t_draft += ggml_time_us() - t0p; }
         }
 
         // make checkpoints if needed
@@ -5095,12 +5120,15 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        const int64_t t0d = ggml_time_us();
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        const bool smie_prof_step = g_smie_prof.on() && batch.view.size() <= 8;
+        if (smie_prof_step) { g_smie_prof.t_decode += ggml_time_us() - t0d; }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5172,9 +5200,11 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            const int64_t t0s = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (smie_prof_step) { g_smie_prof.t_process += ggml_time_us() - t0s; }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5183,6 +5213,8 @@ private:
                 throw std::runtime_error("failed to process speculative batch");
             }
         }
+
+        if (smie_prof_step) { g_smie_prof.step(batch.view.size(), t0d); }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {

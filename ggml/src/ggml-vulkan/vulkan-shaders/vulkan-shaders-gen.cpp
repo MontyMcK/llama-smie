@@ -870,6 +870,7 @@ void process_shaders() {
     string_to_spv("moe_cache_assign", "moe_cache_assign.comp", {});
     string_to_spv("moe_cache_book",   "moe_cache_book.comp",   {});
     string_to_spv("moe_host_add",     "moe_host_add.comp",     {});
+    string_to_spv("moe_host_wait",    "moe_host_wait.comp",    {});
 
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"DST_TYPE", "float"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"DST_TYPE", "float"}, {"USE_SUBGROUPS", "1"}}));

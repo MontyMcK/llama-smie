@@ -950,6 +950,13 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // SMIE: nemochonk MXFP4 expert shapes, 1-8 tokens, with and without skipped slots
+    for (int n : {1, 2, 3, 5, 8}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 64, 10, true,  4096, n, 768, 0, false, skip));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 64, 10, false, 768,  n, 4096, 0, false, skip));
+        }
+    }
     std::default_random_engine rng(0);
     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type));
@@ -1974,6 +1981,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // SMIE: Mistral 5 Nano output head (Q8_0 [3072 -> 262144], 855 MB, bigger than the GPU caches) at decode
+    for (int n : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 262144, n, 3072, {1, 1}, {1, 1}));
+    }
+    // SMIE (21 Dec 2026): Mistral 5 Nano (nemochonk) routed experts, MXFP4, 10 used: up [768 -> 4096] (b broadcast)
+    // and down [4096 -> 768], 1-4 tokens (decode and speculative verify)
+    for (int n : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 256, 10, true,  4096, n, 768));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 256, 10, false, 768,  n, 4096));
+    }
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {

@@ -29,6 +29,9 @@ shared int     sh_n_host; // the misses left to the host are the first ones of s
 shared int     sh_vs[WG_SIZE];     // candidate slot of each class list, -1 if none
 shared int64_t sh_vscore[WG_SIZE]; // its score, -1 if no candidate
 shared bool    sh_vempty[WG_SIZE]; // the candidate is an empty slot
+// SMIE: the CRF of each selected expert after the uses of the misses, read once in parallel for the serial sort
+#define CRF_SH_MAX 128
+shared float   sh_crf[CRF_SH_MAX];
 
 // views of smem
 uint o_slot;  // [n_expert] slot of each expert, -2 if not selected, -1 if a miss without a slot yet
@@ -110,6 +113,11 @@ void main() {
         }
     }
     sync_all();
+    // each invocation reads back the CRF it wrote above (or the unchanged one of a hit): no other invocation writes it
+    for (int k = int(tid); k < n_uniq && k < CRF_SH_MAX; k += WG_SIZE) {
+        sh_crf[k] = crf_get(map_l + S_UNIQ(k));
+    }
+    sync_all();
 
     if (tid == 0u) {
         int n     = 0;
@@ -137,11 +145,12 @@ void main() {
             for (int i = 1; i < n; ++i) {
                 const int   k     = S_MISS(i);
                 const int   e     = S_UNIQ(k);
-                const float crf_e = crf_get(map_l + e);
+                const float crf_e = k < CRF_SH_MAX ? sh_crf[k] : crf_get(map_l + e);
                 int j = i;
                 for (; j > 0; --j) {
-                    const int   e_j   = S_UNIQ(S_MISS(j - 1));
-                    const float crf_j = crf_get(map_l + e_j);
+                    const int   k_j   = S_MISS(j - 1);
+                    const int   e_j   = S_UNIQ(k_j);
+                    const float crf_j = k_j < CRF_SH_MAX ? sh_crf[k_j] : crf_get(map_l + e_j);
                     if (!(crf_j > crf_e || (crf_j == crf_e && e_j > e))) {
                         break;
                     }

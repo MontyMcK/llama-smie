@@ -1,0 +1,33 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#pragma use_vulkan_memory_model
+
+// SMIE (21 Dec 2026): the device waits for the host. The batch after a host call (its host_add) is submitted before
+// the host computes its share of the misses; this one-invocation dispatch spins on a word of the call's pinned host
+// memory until the host writes a non-zero value after the function, then copies the count (word 0) to the ticket in
+// device memory, which the host_add reads. The host puts the word back to 0 before it submits the next such batch:
+// the device never writes the host memory here. The reads are relaxed atomics (vector memory loads, never the scalar
+// cache, which could hold an old value of the word).
+// Bounded: after max_iter reads it goes on (the results would be wrong, but the device does not hang).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter
+{
+    uint off_flag;   // offsets from the descriptors, in uints
+    uint off_count;
+    uint off_ticket;
+    uint max_iter;
+} p;
+
+layout (binding = 0) buffer F { uint data_f[]; };
+layout (binding = 1) buffer T { int data_t[]; };
+
+void main() {
+    uint it = 0;
+    while (atomicLoad(data_f[p.off_flag], gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed) == 0u && it < p.max_iter) {
+        it++;
+    }
+    const uint cnt = atomicLoad(data_f[p.off_count], gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+    atomicStore(data_t[p.off_ticket], int(cnt), gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+}

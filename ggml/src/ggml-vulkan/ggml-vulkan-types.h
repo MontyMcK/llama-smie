@@ -979,6 +979,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    // SMIE: Q8_0 mat-vec for very tall matrices (the output head), GGML_VK_Q8_TALL_RM rows per workgroup, 1 column
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_q8_0_tall;
+    uint32_t q8_tall_rm = 0;
+    uint32_t q8_tall_min_m = 65536;
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -1199,6 +1203,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_moe_cache_assign;
     vk_pipeline pipeline_moe_cache_book;
     vk_pipeline pipeline_moe_host_add;
+    vk_pipeline pipeline_moe_host_wait; // SMIE: the device waits for a word of host memory (GGML_VK_MOE_HOST_WAIT)
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1580,6 +1585,8 @@ struct vk_moe_call_pending {
 };
 
 struct vk_moe_state {
+    vk::Semaphore host_sem;      // SMIE: timeline the host signals after each served call (GGML_VK_MOE_HOST_SEM)
+    uint64_t      host_value = 0;
     vk::Semaphore sem;             // timeline
     uint64_t value = 0;            // the last value given to a submission
     vk_buffer readback;            // pinned: the lists of the fills
@@ -1632,6 +1639,7 @@ struct vk_moe_state {
         std::vector<char>    q_reason;     // why the batch was submitted: N normal, E eager, F before a fill, S before a serve, X end
         char    flush_reason = 'N';
         double  idle_by[5] = {}, busy_by[5] = {}, cnt_by[5] = {};
+        double  busy_pos[5] = {}, idle_pos[5] = {}; // SMIE: by position in the layer (batch index - 4) % 4, [4] = the first 4 and the rest
         double  t_async_fn = 0, t_async_wait = 0; // GGML_VK_MOE_ASYNC: on the worker, the calls and the waits for their arguments
     } prof;
 };

@@ -3251,7 +3251,13 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
-    if (lookup.slots_miss != nullptr) {
+    // SMIE (21 Dec 2026): with a host call, the pass over the copied misses comes after the host_add: each row of the
+    // experts comes from one of the cached pass, the host or the copied pass (the others give zero), so the sum is the
+    // same, and the device computes the copied pass after the host instead of in a batch of its own before it
+    // (LLAMA_MOE_CACHE_MISS_LATE=0: the old order)
+    static const bool miss_late = [] { const char * e = getenv("LLAMA_MOE_CACHE_MISS_LATE"); return e == nullptr || atoi(e) != 0; }();
+    const bool late = miss_late && ticket != nullptr && lookup.slots_miss != nullptr;
+    if (lookup.slots_miss != nullptr && !late) {
         // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
         ggml_build_forward_expand(g.gf, experts);
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
@@ -3261,6 +3267,11 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         experts = pimpl->build_host_add(g.ctx0, experts, ticket, lookup.host_ids, sel, input);
         ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
+        if (late) {
+            ggml_build_forward_expand(g.gf, experts);
+            experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
+            g.cb(experts, "ffn_moe_down_merged", lookup.il);
+        }
     } else if (lookup.host_ids != nullptr) {
         // the experts of the host read a tensor that is not in host memory: they are computed in the graph, as with a slot map
         ggml_build_forward_expand(g.gf, experts);
