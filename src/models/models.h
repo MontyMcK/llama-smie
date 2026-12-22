@@ -1787,6 +1787,8 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_moe_routed(ggml_tensor * routed, int il);
         ggml_tensor * build_moe_shared(ggml_tensor * x, ggml_tensor * latent, int il);
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        // SMIE prefill: the attention of a large ubatch in blocks of sub tokens, nullptr if it does not apply
+        ggml_tensor * build_mqa_sub(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t sub);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };

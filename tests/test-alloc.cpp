@@ -671,7 +671,10 @@ static void test_reallocation() {
         bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
         GGML_ASSERT(result);
         check_all_allocated(graph);
-        GGML_ASSERT(backend.context->allocated_total() == 40);
+        // smie vramfix: only the chunk that is too small is reallocated (16 -> 20), the other keeps its 24 bytes
+        // (GGML_GALLOC_GROW_ALL=1: both are reallocated, 20 + 20)
+        const char * grow_all = getenv("GGML_GALLOC_GROW_ALL");
+        GGML_ASSERT(backend.context->allocated_total() == (grow_all && atoi(grow_all) ? 40 : 44));
     }
 }
 

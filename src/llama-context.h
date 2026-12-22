@@ -454,6 +454,13 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
 
+        // SMIE prefill profile (SMIE_PREFILL_PROF=1): per graph with expert copies, time in the copy callback
+        int64_t t_graph = 0;  // start of the graph (us)
+        int64_t t_ids   = 0;  // waiting for the device and reading the ids (us)
+        int64_t t_copy  = 0;  // queueing the copies and uploads (us)
+        int64_t n_calls = 0;
+        size_t  n_bytes = 0;
+
         void reset() {
             ids = nullptr;
             ids_data.clear();

@@ -348,8 +348,112 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 
+// SMIE prefill (21 Dec 2026): the indexer scores, its top-k mask and the KQ mask copy are [n_kv, n_tokens] each, so for a
+// large ubatch at a long context they take most of the compute buffer. With SMIE_ATTN_SUB=n (default 512, 0 = off) a ubatch of
+// more than n tokens computes the indexer, the mask and the attention in blocks of n queries, one after the other, so that these
+// tensors are [n_kv, n] and reused by the blocks. Each query row sees the same keys and the same mask as before.
+static int64_t nemochonk_attn_sub() {
+    static const int64_t v = [] { const char * e = getenv("SMIE_ATTN_SUB"); return e != nullptr && *e != '\0' ? (int64_t) atoll(e) : (int64_t) 512; }();
+    return v;
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_mqa_sub(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t sub) {
+    const auto & l = model.layers[il];
+    auto * attn = inp->get_attn();
+    const auto * mctx_cur = attn->mctx;
+    const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+    auto * raw = attn->self_attn_mask.raw;
+    // SMIE_ATTN_SPARSE=1 (test): the attention gathers only the <= top_k keys that the indexer picked (Vulkan sparse FA hint),
+    // for every ubatch; it needs a dense mask (LLAMA_KV_ROWS_DISABLE=1). Not bit-exact (another summation order).
+    static const bool sparse = [] { const char * e = getenv("SMIE_ATTN_SPARSE"); return e != nullptr && atoi(e) != 0; }();
+    if (!(sparse || (sub > 0 && n_tokens > sub))) {
+        return nullptr;
+    }
+    if (sub <= 0 || n_tokens <= sub) {
+        sub = n_tokens;
+    }
+    if (cparams.training || l.indexer_attn_k == nullptr || raw == nullptr || raw->type != GGML_TYPE_F16 ||
+            raw->ne[1] != n_tokens || raw->ne[2] != 1 || raw->ne[3] != 1 ||
+            cache->get_n_kv() <= hparams.indexer_top_k ||
+            mctx_cur->get_k_scale(il) != nullptr || mctx_cur->get_v_scale(il) != nullptr) {
+        return nullptr;
+    }
+
+    // as build_attn: the projections, then K and V of all the tokens into the cache
+    auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
+    auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+    auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+    // the rotations of a quantized cache, as build_attn
+    ggml_tensor * k_rot = il < (int) attn->self_k_rot.size() ? attn->self_k_rot[il] : nullptr;
+    ggml_tensor * v_rot = il < (int) attn->self_v_rot.size() ? attn->self_v_rot[il] : nullptr;
+    if (k_rot) {
+        q = llama_mul_mat_hadamard(ctx0, q, k_rot);
+        k = llama_mul_mat_hadamard(ctx0, k, k_rot);
+    }
+    if (v_rot) {
+        v = llama_mul_mat_hadamard(ctx0, v, v_rot);
+    }
+
+    // as build_indexer_mask: the indexer keys of all the tokens into its cache
+    const int64_t dim   = hparams.indexer_head_size;
+    const int64_t heads = hparams.indexer_n_head;
+    auto * ik = build_lora_mm(l.indexer_attn_k, x);
+    ik = build_norm(ik, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+    ik = ggml_reshape_3d(ctx0, ik, dim, 1, n_tokens);
+    ggml_build_forward_expand(gf, cache->cpy_k(ctx0, ik, attn->get_k_idxs(), il));
+    auto * keys = cache->get_k(ctx0, il);
+    if (keys->ne[3] != 1) {
+        return nullptr; // (nothing used yet: the indexer keys are stored as build_indexer_mask would)
+    }
+
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, v);
+    ggml_build_forward_expand(gf, k);
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k, attn->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v, attn->get_v_idxs(), il));
+    auto * kc = mctx_cur->get_k(ctx0, il);
+    auto * vc = mctx_cur->get_v(ctx0, il);
+
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_INFO("%s: attention of %lld tokens in blocks of %lld%s\n", __func__, (long long) n_tokens, (long long) sub, sparse ? ", sparse FA hint" : "");
+        }
+    }
+    ggml_tensor * out = nullptr;
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += sub) {
+        const int64_t nt = std::min(sub, n_tokens - t0);
+        auto * xj = ggml_view_2d(ctx0, x, x->ne[0], nt, x->nb[1], t0*x->nb[1]);
+        auto * qi = build_norm(xj, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+        qi = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, qi), dim, heads, nt, 1);
+        auto * w = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, xj), 1.0f/sqrtf(float(dim*heads)));
+        w = ggml_reshape_4d(ctx0, w, heads, nt, 1, 1);
+        auto * mj = ggml_view_4d(ctx0, raw, raw->ne[0], nt, 1, 1, raw->nb[1], raw->nb[2], raw->nb[3], t0*raw->nb[1]);
+        auto * scores = ggml_lightning_indexer(ctx0, qi, keys, w, mj);
+        cb(scores, "indexer_score", il);
+        auto * idx = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+        cb(idx, "indexer_top_k", il);
+        auto * mask = build_top_k_mask(mj, idx, il);
+        auto * qj = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
+        auto * o = build_attn_mha(qj, kc, vc, mask, attn->self_attn_mask.rows, nullptr, nullptr, nullptr, nullptr, sparse ? (int64_t) hparams.indexer_top_k : 0,
+                1.0f/sqrtf(n_embd_head_k), il);
+        cb(o, "kqv_out", il);
+        // block by block: the next block's [n_kv, sub] tensors reuse this block's memory
+        ggml_build_forward_expand(gf, o);
+        out = out == nullptr ? o : ggml_concat(ctx0, out, o, 1);
+    }
+    if (v_rot) {
+        out = llama_mul_mat_hadamard(ctx0, out, v_rot);
+    }
+    return build_lora_mm(l.wo, out);
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
+    if (auto * cur = build_mqa_sub(inp, x, il, nemochonk_attn_sub())) {
+        return cur;
+    }
     auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);

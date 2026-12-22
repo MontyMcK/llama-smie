@@ -3490,9 +3490,21 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    {
+        // SMIE prefill profile: the previous graph with expert copies, measured up to the start of this one
+        static const bool prof = [] { const char * e = getenv("SMIE_PREFILL_PROF"); return e != nullptr && atoi(e) != 0; }();
+        auto & ce = copy_experts;
+        const int64_t now = ggml_time_us();
+        if (prof && ce.n_calls > 0) {
+            LLAMA_LOG_INFO("smie_prefill: period %8.1f ms  ids-wait %8.1f ms  copy %8.1f ms  calls %3lld  %8.1f MiB uploaded/copied\n",
+                (now - ce.t_graph)/1e3, ce.t_ids/1e3, ce.t_copy/1e3, (long long) ce.n_calls, ce.n_bytes/1024.0/1024.0);
+        }
+        ce.t_graph = now; ce.t_ids = 0; ce.t_copy = 0; ce.n_calls = 0; ce.n_bytes = 0;
+    }
 
     if (moe_cache) {
         moe_cache->set_host_threadpool(tp);
+        moe_cache->begin_graph();
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -3541,6 +3553,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
+
+    const int64_t t_start = ggml_time_us();
+    st.n_calls++;
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
@@ -3596,6 +3611,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         st.ids = ids;
     }
+    const int64_t t_ids_done = ggml_time_us();
+    st.t_ids += t_ids_done - t_start;
 
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
@@ -3637,6 +3654,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
     }
+    for (int64_t e = 0; e < n_expert; ++e) {
+        st.n_bytes += st.used[e] ? expert_size : 0;
+    }
+    st.t_copy += ggml_time_us() - t_ids_done;
 
     return true;
 }

@@ -424,6 +424,34 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
+// smie vramfix: headroom for the chunks of device compute buffers (GGML_GALLOC_PAD_MIB, default 64, 0 = off)
+// The graphs computed later can need a bit more than the reserved one (llama-SMIE: the first real prefill ubatches of
+// Mistral 5 Nano needed 973.5 and 977 MiB in a chunk reserved at 968 MiB). A runtime reallocation of a compute buffer
+// frees the old buffer and allocates a new one while the device memory is nearly full; the kernel frees the old one
+// lazily, so the new one can land in GTT (system memory) and every later decode step then runs from there.
+// Rounding each device chunk up (a sixteenth plus a 64 MiB step, capped at the buffer type's maximum) lets the startup
+// reserve absorb that, so no reallocation happens while serving. Host buffer types keep the exact size.
+static size_t ggml_gallocr_pad_size(ggml_backend_buffer_type_t buft, size_t size) {
+    static long pad_mib = -1;
+    if (pad_mib < 0) {
+        const char * env = getenv("GGML_GALLOC_PAD_MIB");
+        pad_mib = env ? atol(env) : 64;
+        if (pad_mib < 0) {
+            pad_mib = 0;
+        }
+    }
+    if (size == 0 || pad_mib == 0 || ggml_backend_buft_is_host(buft)) {
+        return size;
+    }
+    const size_t step   = (size_t) pad_mib*1024*1024;
+    const size_t max    = ggml_backend_buft_get_max_size(buft);
+    size_t       padded = (size + size/16 + step - 1)/step*step;
+    if (padded > max) {
+        padded = max > size ? max : size;
+    }
+    return padded;
+}
+
 // with min_sizes, every chunk n is at least min_sizes[n] bytes
 static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, const size_t * min_sizes, enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
@@ -432,7 +460,7 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     }
 
     for (int n = 0; n < GGML_VBUFFER_MAX_CHUNKS; n++) {
-        size_t chunk_size = n < talloc->n_chunks ? talloc->chunks[n]->max_size : 0;
+        size_t chunk_size = n < talloc->n_chunks ? ggml_gallocr_pad_size(buft, talloc->chunks[n]->max_size) : 0;
         if (min_sizes != NULL && min_sizes[n] > chunk_size) {
             chunk_size = min_sizes[n];
         }
@@ -994,6 +1022,41 @@ static bool ggml_gallocr_reserve_n_impl(
             // only measuring, keep the buffer of the other allocators
             realloc = false;
         }
+        // smie vramfix: a buffer that already exists only replaces the chunks that are too small, padded, and keeps the
+        // others: reallocating all of them would free and allocate the whole compute buffer (~1 GiB) while serving
+        // GGML_GALLOC_GROW_ALL=1 restores the old behaviour
+        static int grow_all = -1;
+        if (grow_all < 0) {
+            const char * env = getenv("GGML_GALLOC_GROW_ALL");
+            grow_all = env && atoi(env) != 0;
+        }
+        if (realloc && !no_alloc && !grow_all && galloc->buffers[i] != NULL && galloc->buf_tallocs[i]->n_chunks <= GGML_VBUFFER_MAX_CHUNKS) {
+            struct vbuffer * vb = galloc->buffers[i];
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                const size_t cur_chunk_size = ggml_vbuffer_chunk_size(vb, c);
+                const size_t need           = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+                if (need <= cur_chunk_size && vb->chunks[c] != NULL) {
+                    continue;
+                }
+                const size_t new_chunk_size = ggml_gallocr_pad_size(galloc->bufts[i], need);
+                GGML_LOG_INFO("%s: %s compute buffer chunk %d grows from %.2f MiB to %.2f MiB (graph needs %.2f MiB)\n", __func__,
+                    ggml_backend_buft_name(galloc->bufts[i]), c, cur_chunk_size/1024.0/1024.0, new_chunk_size/1024.0/1024.0, need/1024.0/1024.0);
+                ggml_backend_buffer_free(vb->chunks[c]);
+                vb->chunks[c] = NULL;
+                // the tensors allocated in the old chunk are no longer valid
+                galloc->pool->gen++;
+                vb->chunks[c] = ggml_backend_buft_alloc_buffer(galloc->bufts[i], new_chunk_size);
+                if (vb->chunks[c] == NULL) {
+                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_chunk_size);
+                    // as after a failed full reallocation: no buffer, the next reserve allocates it again
+                    ggml_vbuffer_free(vb);
+                    galloc->buffers[i] = NULL;
+                    return false;
+                }
+                ggml_backend_buffer_set_usage(vb->chunks[c], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            }
+            continue;
+        }
         if (realloc) {
 #ifndef NDEBUG
             {
@@ -1035,7 +1098,7 @@ void ggml_gallocr_reserve_n_size(
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
+            sizes[i] += ggml_gallocr_pad_size(galloc->bufts[i], galloc->buf_tallocs[i]->chunks[c]->max_size);
         }
     }
 }

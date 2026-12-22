@@ -1,4 +1,6 @@
 #pragma once
+
+#include <functional>
 #include "ggml-vulkan-push-constants.h"
 #include "ggml-vulkan-codegen.h"
 
@@ -57,6 +59,12 @@ void ggml_vk_host_free(void * ptr);
 void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset);
 void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size);
 void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t size);
+// smie vramfix: the largest staging copy (GGML_VK_STAGING_MAX_MIB, default 64, 0 = no limit); larger unpinned copies go in
+// pieces, so the host-visible staging buffers (system memory, GTT) stay small instead of keeping the size of the largest copy
+size_t ggml_vk_staging_max();
+// calls f(src_offset, dst_offset, width, height) for pieces of a 2D copy that each fit in max bytes
+void ggml_vk_staging_pieces(size_t spitch, size_t dpitch, size_t width, size_t height, size_t max,
+                            const std::function<void(size_t, size_t, size_t, size_t)> & f);
 bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging = false);
 bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t size, bool sync_staging = false);
 void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height);

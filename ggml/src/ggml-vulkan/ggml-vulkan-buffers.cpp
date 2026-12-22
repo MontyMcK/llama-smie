@@ -383,6 +383,44 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
     buf_offset = (const uint8_t *) ptr - (const uint8_t *) entry.base;
 }
 
+size_t ggml_vk_staging_max() {
+    static const size_t max = [] {
+        // GGML_VK_STAGING_MAX_BYTES: for tests
+        if (const char * bytes = getenv("GGML_VK_STAGING_MAX_BYTES")) {
+            const long long n = atoll(bytes);
+            return n > 0 ? (size_t) n : SIZE_MAX;
+        }
+        const char * env = getenv("GGML_VK_STAGING_MAX_MIB");
+        const long long mib = env ? atoll(env) : 64;
+        return mib > 0 ? (size_t) mib*1024*1024 : SIZE_MAX;
+    }();
+    return max;
+}
+
+void ggml_vk_staging_pieces(size_t spitch, size_t dpitch, size_t width, size_t height, size_t max,
+                            const std::function<void(size_t, size_t, size_t, size_t)> & f) {
+    if (width == spitch && width == dpitch) {
+        // contiguous: pieces of max bytes
+        const size_t total = width*height;
+        for (size_t off = 0; off < total; off += max) {
+            f(off, off, std::min(max, total - off), 1);
+        }
+    } else if (width <= max) {
+        // whole rows
+        const size_t rows = max/width;
+        for (size_t r = 0; r < height; r += rows) {
+            f(r*spitch, r*dpitch, width, std::min(rows, height - r));
+        }
+    } else {
+        // rows longer than max: pieces of each row
+        for (size_t r = 0; r < height; r++) {
+            for (size_t off = 0; off < width; off += max) {
+                f(r*spitch + off, r*dpitch + off, std::min(max, width - off), 1);
+            }
+        }
+    }
+}
+
 void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
     if (device->sync_staging == nullptr || device->sync_staging->size < size) {
         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
@@ -616,6 +654,18 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
     } else {
         std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
 
+        if (width*height > ggml_vk_staging_max()) {
+            vk_buffer pinned = nullptr;
+            size_t pinned_offset = 0;
+            ggml_vk_host_get(dst->device, src, pinned, pinned_offset);
+            if (pinned == nullptr) {
+                ggml_vk_staging_pieces(spitch, dpitch, width, height, ggml_vk_staging_max(), [&](size_t so, size_t dof, size_t w, size_t h) {
+                    ggml_vk_buffer_write_2d(dst, offset + dof, (const uint8_t *) src + so, spitch, dpitch, w, h);
+                });
+                return;
+            }
+        }
+
         vk_context subctx = ggml_vk_begin_sync_ctx(dst->device, dst->device->transfer_queue->cmd_pool);
         bool ret = ggml_vk_buffer_write_2d_async(subctx, dst, offset, src, spitch, dpitch, width, height, true);
         GGML_ASSERT(ret);
@@ -743,6 +793,18 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
         }
     } else {
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+
+        if (width*height > ggml_vk_staging_max()) {
+            vk_buffer pinned = nullptr;
+            size_t pinned_offset = 0;
+            ggml_vk_host_get(src->device, dst, pinned, pinned_offset);
+            if (pinned == nullptr) {
+                ggml_vk_staging_pieces(spitch, dpitch, width, height, ggml_vk_staging_max(), [&](size_t so, size_t dof, size_t w, size_t h) {
+                    ggml_vk_buffer_read_2d(src, offset + so, (uint8_t *) dst + dof, spitch, dpitch, w, h);
+                });
+                return;
+            }
+        }
 
         vk_context subctx = ggml_vk_begin_sync_ctx(src->device, src->device->transfer_queue->cmd_pool);
         bool ret = ggml_vk_buffer_read_2d_async(subctx, src, offset, dst, spitch, dpitch, width, height, true);

@@ -100,6 +100,9 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
+    // a graph starts (the staged uploads predict the next upload from the order in the last graph)
+    void begin_graph();
+
     // the threadpool of the context for the next graph, the CPU share within the graph can run on it (LLAMA_MOE_CACHE_SHARED_TP=1)
     void set_host_threadpool(ggml_threadpool_t tp);
 

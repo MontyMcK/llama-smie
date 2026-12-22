@@ -117,7 +117,81 @@ host copies the misses (~20 us) and runs the CPU experts (~190 us) before it sub
   output-head mat-vecs: no gain. `--moe-cache-cpu-share 0.97`: same as 0.95.
 
 **Next lead:** shorten the dispatch chain itself (fuse the fills into the assign; fuse host_add, the weighting and the
-sum), estimated +2.5 tok/s. Prefill (209 tok/s on a 6.5K-token prompt vs 688-750 for Project Maya) is untouched.
+sum), estimated +2.5 tok/s. Prefill was untouched here; it is now 3.7-3.9x faster, see [Fast prefill](#fast-prefill--post-prefill-vram-no-drop-23-dec-2026) below.
+
+## Fast prefill + post-prefill VRAM no-drop (23 Dec 2026)
+
+Two fixes ship together as `b13526-fast` (= smie65 + `vramfix.diff` + `prefill.diff`; the diffs touch disjoint files).
+Live on the one machine since 23 Dec.
+
+### 1. Post-prefill VRAM realloc / GTT-spill fix (vramfix)
+
+After any long prefill, decode used to drop from about 63 tok/s to about 50 and stay there. Cause: at the first real
+prefill ggml-alloc reallocated the device compute buffer while VRAM was nearly full; the driver freed the old buffer
+lazily, so the new one landed in GTT (system memory) and every later decode step then ran partly from there.
+
+Fix: pad each device compute-buffer chunk at reserve (a sixteenth plus a 64 MiB step, capped at the buffer type's
+maximum; host buffers exempt), so the startup reserve already holds the worst case, and if a chunk is ever undersized,
+grow only that chunk instead of reallocating the whole buffer. `GGML_GALLOC_PAD_MIB` (default 64, 0 = off);
+`GGML_GALLOC_GROW_ALL=1` restores the old all-realloc behaviour; `GGML_VK_STAGING_MAX_MIB` (default 64) splits large
+unpinned host copies so the host-visible staging buffer stays small.
+
+A/B, same window, 3.2K-token prefill then decode (measured 22 Dec):
+
+| build | decode before prefill | decode after prefill | compute-buffer reallocs | GTT delta |
+|---|---|---|---|---|
+| smie65 (old) | 64.1 tok/s | 50.4 / 52.4 (dropped) | 1 (973.5 MiB != 1096) | +1127 MiB |
+| b13526-fast | 64.0 tok/s | 62.5 / 64.9 (held) | 0 | +79 MiB |
+
+### 2. Fast prefill (staged pinned uploads + prefetch + attention-in-blocks + bigger ubatch)
+
+For a prefill ubatch over 32 tokens the MoE cache lookup is bypassed and every expert the ubatch uses is uploaded to the
+GPU (about 35 GiB per ubatch from about 64 tokens on). ggml-vulkan did that upload as one single-threaded memcpy into
+one staging buffer, then submit and wait, the GPU idle meanwhile, so each 512 tokens cost one full expert sweep at any
+context depth. Four changes:
+
+- **Staged pinned uploads** (`moe_cache_reader` staged mode): 8 worker threads copy the experts from the mmap into a
+  ring of 24 pinned 8 MiB slots, each DMA'd as it fills. `LLAMA_MOE_CACHE_STAGED` (on), `_STAGE_THREADS` / `_STAGE_MIB`
+  / `_STAGE_SLOTS`.
+- **Prefetch**: while the GPU computes, the workers copy the head (512 MiB) of the next upload, in the order learned
+  from the previous graph. `LLAMA_MOE_CACHE_PREFETCH_MIB` (default 512, 0 = off).
+- **Attention in blocks of 512 queries** (nemochonk): the indexer, top-k mask and flash attention of a large ubatch run
+  in 512-query blocks, so their [n_kv, n_tokens] tensors stay small and the ub2048 compute buffer is 1880 MiB instead of
+  2864. Bit-exact per block (every query sees the same keys and the same mask). `SMIE_ATTN_SUB` (default 512, 0 = off).
+- **`-b 2048 -ub 2048`** (flag): one expert sweep per 2048 tokens instead of per 512.
+
+Prefill, clean window (measured 21 Dec; under a disk-busy window the same build did 304 / 341 / 346):
+
+| prompt | live smie65 | b13526-fast -ub 2048 | speedup |
+|---|---|---|---|
+| 6.5K | 137 tok/s | 511 | 3.7x |
+| 33K | 144 tok/s | 571 | 3.9x |
+
+Live sanity after the 23 Dec swap: 516 tok/s on a 9.1K-token prompt.
+
+### Decode is unchanged, quality is identical
+
+Decode nanobench, 3 x 400-600 tokens (measured): smie65 62.4 tok/s, b13526-fast -ub 2048 62.5. No regression from the
+merge or the bigger ubatch.
+
+Quality gate, llama-perplexity --kl-divergence, 4 x 4096, base = smie65 at ub512:
+
+| compare | mean KLD | 99% KLD | same top token | PPL ratio |
+|---|---|---|---|---|
+| b13526-fast ub2048 vs base | 0.000375 | 0.0077 | 99.79% | 1.000135 |
+| b13526-fast ub512 vs base (noise floor) | 0.000000 | 0.00001 | 100.00% | 1.000000 |
+
+The bigger ubatch is quality-identical to the live engine: the ub2048 path diverges only in matmul-batch float noise,
+and greedy at ub512 is bit-exact (400/400, max logprob difference 0). test-moe-cache-ops 24/24; test-backend-ops
+MUL_MAT_ID / TOP_K / FLASH_ATTN_EXT OK; test-alloc 39/39 (both the partial-grow and the GGML_GALLOC_GROW_ALL paths).
+Stress: 41 turns up to 35,642 prompt tokens plus fresh prompts up to 30K, no assert, no device lost.
+
+### Live flags
+
+Same as smie65 plus `-b 2048 -ub 2048`. The ub2048 compute buffer is about 780 MiB bigger, so with cache 6800 the card
+has only about 300 MiB free at peak; the live unit runs `--moe-cache-mib 6200` for headroom next to the desktop (costs
+about 1 tok/s decode). cache 6800 is fine on a machine with the GPU to itself.
+
 
 ## Known limits and next leads
 

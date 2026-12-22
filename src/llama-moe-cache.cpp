@@ -534,9 +534,14 @@ struct moe_cache_reader {
         size_t          size;
     };
 
-    static constexpr int32_t n_threads = 8;
-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
-    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
+    // SMIE prefill (21 Dec 2026): staged mode (mm = true) copies the experts from the mmap'd model files into the pinned slots with
+    // memcpy on the worker threads instead of reading them with direct I/O. Without it, an upload of unpinned host experts is a
+    // synchronous, single-threaded memcpy into one staging buffer followed by its DMA, the large ubatches of a prefill spend most
+    // of their time there (LLAMA_MOE_CACHE_STAGED=0: off, LLAMA_MOE_CACHE_STAGE_THREADS / _STAGE_MIB / _STAGE_SLOTS)
+    int32_t n_threads = 8;
+    size_t  slot_size = 2ull*1024*1024; // per read
+    int32_t n_slots   = 4*8;            // per device, so that the reads run ahead of the uploads
+    bool    mm        = false;
 
 #ifdef _WIN32
     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
@@ -577,7 +582,30 @@ struct moe_cache_reader {
         ggml_backend_buffer_ptr buf;
         std::vector<slot> slots;
         size_t next = 0; // slot of the next piece
+
+        // prefetch (staged mode): pinned memory that the workers fill with the head of the predicted next upload
+        ggml_backend_buffer_ptr pf_buf;
+        uint8_t            * pf_base  = nullptr;
+        ggml_backend_event_t pf_event = nullptr;
+        bool                 pf_busy  = false;
     };
+
+    // SMIE prefill: in staged mode the workers copy the start of the next upload (the experts of the next MUL_MAT_ID of a
+    // large ubatch, predicted from the order of the previous one) while the device computes, so that less of the copy is
+    // left for after the device has finished (LLAMA_MOE_CACHE_PREFETCH_MIB, default 512, 0 = off)
+    struct pf_job {
+        const uint8_t * src;
+        size_t          n;
+        uint8_t       * buf;
+    };
+    size_t pf_cap = 0;
+    std::vector<pf_job>  pf_jobs;
+    std::vector<uint8_t> pf_state; // 0 = pending, 1 = copied
+    size_t pf_ready = 0;
+    size_t pf_taken = 0;
+    std::vector<std::vector<std::pair<const uint8_t *, size_t>>> pf_hist; // pieces of the uploads of the last graph, in order
+    size_t pf_call = 0; // number of the next upload in this graph
+    size_t pf_hits = 0; // bytes served from the prefetch
 
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
@@ -595,10 +623,27 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+    static int32_t env_int(const char * name, int32_t def, int32_t lo, int32_t hi) {
+        const char * e = getenv(name);
+        return e != nullptr && *e != '\0' ? std::max(lo, std::min(hi, atoi(e))) : def;
+    }
+
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool staged = false) {
+        mm = staged;
+        if (mm) {
+            n_threads = env_int("LLAMA_MOE_CACHE_STAGE_THREADS", 8, 1, 64);
+            slot_size = (size_t) env_int("LLAMA_MOE_CACHE_STAGE_MIB", 8, 1, 256)*1024*1024;
+            n_slots   = env_int("LLAMA_MOE_CACHE_STAGE_SLOTS", 3*n_threads, 2, 1024);
+            pf_cap    = (size_t) env_int("LLAMA_MOE_CACHE_PREFETCH_MIB", 512, 0, 8192)*1024*1024;
+        }
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
+            if (mm) {
+                // no file reads: the pieces are copied from the mapping, unaligned
+                files.push_back({ (const uint8_t *) m.addr, m.size, 1, nullptr, native_file{} });
+                continue;
+            }
 #if defined(__APPLE__)
             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
@@ -651,6 +696,15 @@ struct moe_cache_reader {
             }
             stage & st = stages[backend];
             st.buf = std::move(buf);
+            if (mm && pf_cap > 0) {
+                st.pf_buf.reset(ggml_backend_buft_alloc_buffer(buft, pf_cap));
+                st.pf_base  = st.pf_buf ? (uint8_t *) ggml_backend_buffer_get_base(st.pf_buf.get()) : nullptr;
+                st.pf_event = st.pf_base ? ggml_backend_event_new(dev) : nullptr;
+                if (st.pf_base == nullptr || st.pf_event == nullptr) {
+                    LLAMA_LOG_WARN("%s: no pinned prefetch buffer for %s\n", __func__, ggml_backend_name(backend));
+                    st.pf_base = nullptr;
+                }
+            }
             for (int32_t i = 0; i < n_slots; ++i) {
                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
             }
@@ -658,7 +712,11 @@ struct moe_cache_reader {
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        LLAMA_LOG_INFO("%s: %s the uploaded experts %s, %d threads, %d pinned slots of %zu MiB per device\n", __func__,
+            mm ? "staging" : "reading", mm ? "from the mmap through pinned memory" : "with direct I/O", n_threads, n_slots, slot_size/1024/1024);
+        if (mm) {
+            LLAMA_LOG_INFO("%s: prefetch of the next upload: %zu MiB\n", __func__, pf_cap/1024/1024);
+        }
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -678,6 +736,12 @@ struct moe_cache_reader {
         }
         // the backends may already be freed, the events belong to the devices
         for (auto & [backend, st] : stages) {
+            if (st.pf_event) {
+                if (st.pf_busy) {
+                    ggml_backend_event_synchronize(st.pf_event);
+                }
+                ggml_backend_event_free(st.pf_event);
+            }
             for (slot & s : st.slots) {
                 if (s.event) {
                     if (s.busy) {
@@ -752,14 +816,30 @@ struct moe_cache_reader {
     void worker() {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
-            cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
+            cv_work.wait(lock, [this] { return stop || n_taken < n_ready || pf_taken < pf_ready; });
             if (stop) {
                 return;
+            }
+            if (n_taken >= n_ready) {
+                // no upload waits: prefetch
+                const size_t j = pf_taken++;
+                const pf_job job = pf_jobs[j];
+                lock.unlock();
+                memcpy(job.buf, job.src, job.n);
+                lock.lock();
+                pf_state[j] = 1;
+                cv_done.notify_all();
+                continue;
             }
             const size_t i = n_taken++;
             const piece p = pieces[i];
             lock.unlock();
-            const bool res = read_piece(p);
+            bool res = true;
+            if (mm) {
+                memcpy(p.buf, p.src, p.n);
+            } else {
+                res = read_piece(p);
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
@@ -778,6 +858,7 @@ struct moe_cache_reader {
         stage & st = it->second;
 
         // the workers are idle between uploads
+        // staged mode: the pieces end at multiples of slot_size of the source address, so that they are the same in each ubatch
         pieces.clear();
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
@@ -788,11 +869,68 @@ struct moe_cache_reader {
             for (size_t done = 0; done < r.size; ) {
                 const size_t offs   = (r.src - f->addr) + done;
                 const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
+                const size_t room   = mm ? slot_size - (size_t) ((uintptr_t) (r.src + done) % slot_size) : slot_size - skew;
+                const size_t n      = std::min(r.size - done, room);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
                 done += n;
+            }
+        }
+
+        // the prefetch: no new jobs, wait for those being copied; the pieces inside a copied job are uploaded from it
+        const bool pf = mm && st.pf_base != nullptr;
+        std::vector<piece> from_pf;
+        if (pf) {
+            std::unique_lock<std::mutex> lock(mutex);
+            pf_ready = pf_taken;
+            cv_done.wait(lock, [&] { return std::all_of(pf_state.begin(), pf_state.begin() + pf_taken, [](uint8_t x) { return x != 0; }); });
+            std::unordered_map<const uint8_t *, std::vector<size_t>> done_jobs; // chunk start -> jobs
+            for (size_t j = 0; j < pf_taken; ++j) {
+                done_jobs[pf_chunk(pf_jobs[j].src)].push_back(j);
+            }
+            lock.unlock();
+
+            if (!done_jobs.empty()) {
+                std::vector<piece> rest;
+                rest.reserve(pieces.size());
+                for (piece & p : pieces) {
+                    const auto itj = done_jobs.find(pf_chunk(p.src));
+                    bool hit = false;
+                    if (itj != done_jobs.end()) {
+                        for (size_t j : itj->second) {
+                            const pf_job & job = pf_jobs[j];
+                            if (job.src <= p.src && p.src + p.n <= job.src + job.n) {
+                                p.buf = job.buf + (p.src - job.src);
+                                from_pf.push_back(p);
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hit) {
+                        rest.push_back(p);
+                    }
+                }
+                pieces.swap(rest);
+            }
+
+            // learn the order of the uploads in a graph: this one is number pf_call
+            if (pf_hist.size() <= pf_call) {
+                pf_hist.resize(pf_call + 1);
+            }
+            auto & h = pf_hist[pf_call];
+            h.clear();
+            size_t sz = 0;
+            for (const piece & p : from_pf) {
+                if (sz + p.n > pf_cap) break;
+                h.emplace_back(p.src, p.n);
+                sz += p.n;
+            }
+            for (const piece & p : pieces) {
+                if (sz + p.n > pf_cap) break;
+                h.emplace_back(p.src, p.n);
+                sz += p.n;
             }
         }
         {
@@ -804,8 +942,8 @@ struct moe_cache_reader {
 
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
         size_t n_disp = 0;
-        for (size_t i = 0; i < pieces.size(); ++i) {
-            while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
+        auto dispatch = [&](size_t limit) {
+            while (ok && n_disp < pieces.size() && n_disp < limit) {
                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
                 if (s.busy) {
                     if (s.event) {
@@ -822,6 +960,22 @@ struct moe_cache_reader {
                 }
                 cv_work.notify_one();
             }
+        };
+
+        if (!from_pf.empty()) {
+            // the workers copy the rest while the prefetched pieces are uploaded
+            dispatch(st.slots.size());
+            for (const piece & p : from_pf) {
+                ggml_backend_tensor_set_async(backend, p.dst, p.buf, p.dst_offs, p.n);
+                bytes   += p.n;
+                pf_hits += p.n;
+            }
+            ggml_backend_event_record(st.pf_event, backend);
+            st.pf_busy = true;
+        }
+
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            dispatch(i + st.slots.size());
 
             const piece & p = pieces[i];
             if (p.buf != nullptr) {
@@ -846,6 +1000,39 @@ struct moe_cache_reader {
         }
 
         st.next = (st.next + n_disp) % st.slots.size();
+
+        // the next upload is predicted from the previous graph: its head is copied while the device computes
+        if (pf && ok) {
+            pf_call++;
+            const size_t nx = pf_call < pf_hist.size() && !pf_hist[pf_call].empty() ? pf_call : 0;
+            if (nx < pf_hist.size() && !pf_hist[nx].empty()) {
+                // the uploads from the prefetch buffer must be done before it is written again
+                if (st.pf_busy) {
+                    ggml_backend_event_synchronize(st.pf_event);
+                    st.pf_busy = false;
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                pf_jobs.clear();
+                size_t off = 0;
+                for (const auto & [src, n] : pf_hist[nx]) {
+                    pf_jobs.push_back({ src, n, st.pf_base + off });
+                    off += n;
+                }
+                pf_state.assign(pf_jobs.size(), 0);
+                pf_taken = 0;
+                pf_ready = pf_jobs.size();
+            }
+            cv_work.notify_all();
+        }
+    }
+
+    const uint8_t * pf_chunk(const uint8_t * p) const {
+        return p - (uintptr_t) p % slot_size;
+    }
+
+    // a new graph starts: its uploads are numbered from 0
+    void new_graph() {
+        pf_call = 0;
     }
 };
 
@@ -1631,14 +1818,17 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-                if (direct_io) {
+                // SMIE prefill: without direct I/O, the uploads of the large ubatches are staged through pinned memory by the workers
+                const char * env_staged = getenv("LLAMA_MOE_CACHE_STAGED");
+                const bool staged = !direct_io && (env_staged == nullptr || *env_staged == '\0' || atoi(env_staged) != 0);
+                if (direct_io || staged) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
                         if (d.host_bytes > 0) {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends);
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, staged);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
@@ -3025,7 +3215,8 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         if (reader) {
-            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+            LLAMA_LOG_INFO("llama_moe_cache: %s: %.2f MiB%s (%.2f MiB from the prefetch)\n", reader->mm ? "staged uploads" : "direct I/O", reader->bytes/1024.0/1024.0,
+                reader->ok ? "" : ", disabled after a failed read", reader->pf_hits/1024.0/1024.0);
         }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {
@@ -3307,6 +3498,12 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
     return true;
+}
+
+void llama_moe_cache::begin_graph() {
+    if (pimpl->reader) {
+        pimpl->reader->new_graph();
+    }
 }
 
 void llama_moe_cache::set_host_threadpool(ggml_threadpool_t tp) {

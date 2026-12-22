@@ -18815,6 +18815,14 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
+    if (!ret && size * n_copies > ggml_vk_staging_max()) {
+        // smie vramfix: unpinned and large (e.g. the experts a prefill ubatch uploads): in pieces through a small staging buffer
+        ggml_vk_staging_pieces(stride_data, stride_tensor, size, n_copies, ggml_vk_staging_max(), [&](size_t so, size_t dof, size_t w, size_t h) {
+            ggml_backend_vk_set_tensor_2d_async(backend, tensor, (const uint8_t *) data + so, offset + dof, w, h, stride_tensor, stride_data);
+        });
+        return;
+    }
+
     if (!ret) {
         const size_t staging_size = size * n_copies;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
@@ -18870,6 +18878,14 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 
     auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
     bool ret = ggml_vk_buffer_read_2d_async(compute_ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies);
+
+    if (!ret && size * n_copies > ggml_vk_staging_max()) {
+        // smie vramfix: unpinned and large (e.g. a sequence state saved to the prompt cache): in pieces through a small staging buffer
+        ggml_vk_staging_pieces(stride_tensor, stride_data, size, n_copies, ggml_vk_staging_max(), [&](size_t so, size_t dof, size_t w, size_t h) {
+            ggml_backend_vk_get_tensor_2d_async(backend, tensor, (uint8_t *) data + dof, offset + so, w, h, stride_tensor, stride_data);
+        });
+        return;
+    }
 
     if (!ret) {
         const size_t staging_size = size * n_copies;
