@@ -193,6 +193,33 @@ has only about 300 MiB free at peak; the live unit runs `--moe-cache-mib 6200` f
 about 1 tok/s decode). cache 6800 is fine on a machine with the GPU to itself.
 
 
+## Loading F16 hyper-connection mixes (23 Dec 2026)
+
+Some nemochonk quants (an abliterated 95B-A7B build among them) store the 72 tiny 3x3 `hc_attn_mix` /
+`hc_ffn_mix` matrices as F16; every other hyper-connection vector stays F32. The mix feeds
+`ggml_dsv4_hc_post` as its `comb` input, and the fused f32 kernel (CPU and the Vulkan `dsv4_hc_post_f32`
+shader) asserts `comb` is F32, so loading such a model aborted inside `ggml_dsv4_hc_post` at graph build.
+
+Fix (one line in `src/models/nemochonk.cpp`): upcast the mix to F32 at graph build with `ggml_cast`
+(Vulkan runs it as a CPY F16 -> F32, which `supports_op` allows) only when it is not already F32. F16 ->
+F32 is exact, so the fused kernel sees the same values an F32-stored mix would give; F32 mixes pass
+through untouched; the hot kernel is unchanged; and any future F16 model loads.
+
+Gate (llama-perplexity --kl-divergence, 4 x 4096, base = stock b13526 with identical flags both sides,
+abliterated model):
+
+| compare | mean KLD | same top token | PPL ratio |
+|---|---|---|---|
+| S.M.I.E ub512 vs stock | 0.000385 | 99.79% | 0.999994 |
+| S.M.I.E ub2048 vs stock | 0.000380 | 99.84% | 1.000076 |
+
+So the engine computes the F16-mix model the same as stock. It loads, generates coherently, and the
+new HC graph / replay / fusions all run (graphs reused = 2484 over the run). Decode on that abliterated
+model is ~51 tok/s steady against ~62 on the F32-mix model: that gap is **not** the cast (replay is
+intact) but the model's own routing, its MoE cache hit rate is only 64% at 6800 MiB, so about 43 GB of
+experts stream from RAM over the run. The abliteration spreads expert selection and costs cache
+locality; the F16 -> F32 cast itself is free.
+
 ## Known limits and next leads
 
 - The model (51 GB) is bigger than the free page cache, so 2-5 expert pages per token still come from disk.

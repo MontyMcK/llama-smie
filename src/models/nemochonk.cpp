@@ -272,7 +272,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         // streams[i, d, t] = update[i, t]*weights[d] + sum_s streams[i, s, t]*mix[s, d]
         // (mix[s, d] = mix->data[s + n_stream*d], the k-major layout of the matmul; hc_post reads comb[d, s])
         auto * u = ggml_reshape_2d(ctx0, update, n_embd, n_tokens);
-        streams = ggml_dsv4_hc_post(ctx0, u, streams, weights, ggml_transpose(ctx0, mix));
+        // hc_post's comb input must be F32 (the activation type). Some quants store the tiny n_stream x
+        // n_stream mix as F16 (the abliterated Nano does); upcast it, which is exact for F16 so the fused
+        // kernel sees the same values it would from an F32-stored mix. F32 mixes pass through untouched.
+        ggml_tensor * mix_f32 = mix->type == GGML_TYPE_F32 ? mix : ggml_cast(ctx0, mix, GGML_TYPE_F32);
+        streams = ggml_dsv4_hc_post(ctx0, u, streams, weights, ggml_transpose(ctx0, mix_f32));
     };
 
     // the routed experts of a layer read the shortcut, which is read before the attention: they are built before it, so
